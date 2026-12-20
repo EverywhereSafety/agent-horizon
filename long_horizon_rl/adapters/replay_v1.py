@@ -1,8 +1,13 @@
-"""Record native replay admission, eviction and queue depth."""
+"""Observe native replay decisions and reserve ready groups for one actor update."""
 
 import math
 
-from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
+import transfer_queue as tq
+from transfer_queue import KVBatchMeta
+from verl.trainer.ppo.v1.replay_buffer import (
+    ReplayBufferAsync,
+    _accumulate_eviction_metrics,
+)
 
 from long_horizon_rl.timeline import record_event, timeline_enabled
 
@@ -10,6 +15,7 @@ from long_horizon_rl.timeline import record_event, timeline_enabled
 class HorizonReplayBuffer(ReplayBufferAsync):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        self.reserved = set()
         self._reported_depths = {}
 
     def _sync_metadata_from_transfer_queue(self):
@@ -20,9 +26,9 @@ class HorizonReplayBuffer(ReplayBufferAsync):
             depths = {
                 "pending": len(self.pending_keys[partition]),
                 "running": len(self.running_keys[partition]),
-                "ready": len(self.finished_keys[partition]),
+                "ready": len(self.finished_keys[partition] - self.reserved),
                 "failed": len(self.failure_keys[partition]),
-                "reserved": 0,
+                "reserved": len(self.finished_keys[partition] & self.reserved),
             }
             if depths != self._reported_depths.get(partition):
                 record_event("queue_depth", partition=partition, **depths)
@@ -68,12 +74,50 @@ class HorizonReplayBuffer(ReplayBufferAsync):
             )
         return batch
 
+    def _sampleable_terminal_keys(self, partition_id, eviction_reasons):
+        ready = super()._sampleable_terminal_keys(partition_id, eviction_reasons)
+        return ready - self.reserved if partition_id == "train" else ready
+
+    def reserve_ready(self, step, count):
+        """Keep the native prompt keys until the update has completed.
+
+        Old-policy reads and backward use the immutable finished rows. A failed
+        update releases its in-memory selection without deleting queue prompts.
+        """
+        ready, metrics = self.wait_for_sampleable(step, "train", count)
+        versions = self.prompt_global_steps["train"]
+        selected = sorted(ready, key=lambda uid: (versions.get(uid, 0), uid))[:count]
+        keys, tags = [], []
+        members = set(selected)
+        for key, tag in self.partitions["train"].items():
+            if key.rsplit("_", 2)[0] in members:
+                keys.append(key)
+                tags.append(tag)
+        if {key.rsplit("_", 2)[0] for key in keys} != members:
+            raise RuntimeError("a finished prompt group has no trajectory rows")
+        self.reserved.update(selected)
+        return (
+            KVBatchMeta(partition_id="train", keys=keys, tags=tags),
+            selected,
+            metrics,
+        )
+
+    def commit_reservations(self):
+        tq.kv_clear(partition_id="train", keys=sorted(self.reserved))
+        self.reserved.clear()
+
+    def accumulate_eviction_metrics(self, metrics, current):
+        stale_count = current.get(
+            f"{self._metrics_prefix('train')}/off_policy/evicted_samples", 0
+        )
+        _accumulate_eviction_metrics(metrics, current, stale_count)
+
 
 def build_horizon_replay(trainer):
     config = trainer.config.trainer.v1
     sampler = config.sampler
     if (sampler.get("custom_sampler") or {}).get("path"):
-        raise ValueError("Horizon timeline requires the native async sampler")
+        raise ValueError("Horizon timeline/streaming requires the native async sampler")
     poll_interval = float(sampler.get("poll_interval", 2.0))
     if not math.isfinite(poll_interval) or poll_interval <= 0:
         raise ValueError("sampler poll_interval must be finite and positive")

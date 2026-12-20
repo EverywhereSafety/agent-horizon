@@ -36,11 +36,25 @@ class TrajectoryTrainer(
         # The extension name selects this class; native runtime settings retain
         # the separate_async namespace (sync cadence, replay and recovery).
         config.trainer.v1.trainer_mode = "separate_async"
+        self._streaming_chunk_size = config.trainer.get("streaming_groups_per_chunk", 0)
+        self._streaming_expected_sessions = 0
+        if self._streaming_chunk_size:
+            from .streaming_v1 import streaming_chunk_size
+
+            self._streaming_chunk_size = streaming_chunk_size(config)
         super().__init__(config)
+        if self._streaming_chunk_size and (
+            self.use_critic or self.use_reference_policy
+        ):
+            raise ValueError(
+                "streaming requires actor-only GRPO without a critic or reference model"
+            )
 
     def _build_replay_buffer(self):
         sampler = self.config.trainer.v1.sampler
-        if timeline_enabled() and not (sampler.get("custom_sampler") or {}).get("path"):
+        if self._streaming_chunk_size or (
+            timeline_enabled() and not (sampler.get("custom_sampler") or {}).get("path")
+        ):
             from .replay_v1 import build_horizon_replay
 
             return build_horizon_replay(self)
@@ -66,7 +80,15 @@ class TrajectoryTrainer(
 
     def _init_resource_pool_mgr(self):
         super()._init_resource_pool_mgr()
-        if self.config.trainer.get("model_aware_microbatching", False):
+        if self._streaming_chunk_size:
+            import ray
+            from verl.trainer.ppo.v1.trainer_base import Role
+            from .stream_actor_v1 import StreamingActorWorker
+
+            if Role.Actor not in self.role_worker_mapping:
+                raise ValueError("streaming requires a dedicated actor resource pool")
+            self.role_worker_mapping[Role.Actor] = ray.remote(StreamingActorWorker)
+        elif self.config.trainer.get("model_aware_microbatching", False):
             if self.config.trainer.get(
                 "policy_reduction", "trajectory"
             ) == "legacy_row_microbatch" and not self.config.trainer.get(
@@ -87,9 +109,29 @@ class TrajectoryTrainer(
                         ModelAwareActorRolloutRefWorker
                     )
 
+    def prepare_step(self):
+        if self._streaming_chunk_size:
+            self._add_batch_to_generate()
+            return {}
+        return super().prepare_step()
+
+    def _step_once(self, metrics, timing_raw, sample_batch_size):
+        if self._streaming_chunk_size:
+            from .streaming_v1 import stream_step
+
+            return stream_step(self, metrics, timing_raw, sample_batch_size)
+        return super()._step_once(metrics, timing_raw, sample_batch_size)
+
+    def _get_required_batch_multiple(self, dp_size):
+        if self._streaming_expected_sessions:
+            from .streaming_v1 import stream_batch_multiple
+
+            return stream_batch_multiple(self.config.actor_rollout_ref, dp_size)
+        return super()._get_required_batch_multiple(dp_size)
+
     def _balance_batch(self, batch, metrics, *args, **kwargs):
         balance = super()._balance_batch
-        if timeline_enabled():
+        if timeline_enabled() and not self._streaming_expected_sessions:
             return self._stage_call("pack", balance, batch, metrics, *args, **kwargs)
         return balance(batch, metrics, *args, **kwargs)
 
@@ -191,9 +233,8 @@ class TrajectoryTrainer(
         extras = get_non_tensor_data(data, key="extra_fields", default=[])
         if hasattr(extras, "tolist"):
             extras = extras.tolist()
-        self._last_batch_lineage.append(
-            training_lineage(batch.keys, counts, records, extras)
-        )
+        lineage = training_lineage(batch.keys, counts, records, extras)
+        self._last_batch_lineage.append(lineage)
         for key, extra in zip(batch.keys, extras):
             if isinstance(extra, dict):
                 self._last_batch_episode_extras.append(
@@ -202,13 +243,24 @@ class TrajectoryTrainer(
         from long_horizon_rl.episode_metrics import episode_statistics
 
         metrics.update(episode_statistics(self._last_batch_episode_extras))
-        mini_size = (
-            self.config.actor_rollout_ref.actor.ppo_mini_batch_size
-            * self.config.actor_rollout_ref.rollout.n
-        )
-        if len(batch.keys) % mini_size:
-            raise ValueError("batch must be aligned to complete native minibatches")
-        weights = trajectory_weights(batch.keys, counts, len(batch.keys) // mini_size)
+        if self._streaming_expected_sessions:
+            if not lineage["policy_trajectories"]:
+                return batch
+            weights = trajectory_weights(
+                batch.keys,
+                counts,
+                normalization_sessions=self._streaming_expected_sessions,
+            )
+        else:
+            mini_size = (
+                self.config.actor_rollout_ref.actor.ppo_mini_batch_size
+                * self.config.actor_rollout_ref.rollout.n
+            )
+            if len(batch.keys) % mini_size:
+                raise ValueError("batch must be aligned to complete native minibatches")
+            weights = trajectory_weights(
+                batch.keys, counts, len(batch.keys) // mini_size
+            )
         objective_fields = self._objective_fields(data, weights)
         values = [
             row * weight for row, weight in zip(data["advantages"].unbind(), weights)
