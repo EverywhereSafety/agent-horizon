@@ -2,10 +2,10 @@
   "profile": "long_horizon",
   "model": "Qwen/Qwen3.5-4B",
   "framework": {
-    "repository": "https://github.com/volcengine/verl",
-    "commit": "1a8a0f5ffd9d3f169ae4432b68526233ba028102",
+    "repository": "https://github.com/verl-project/verl",
+    "commit": "769b3e600203af5257caad7b7cdb4588b75e4e2e",
     "trainer": "separate_async",
-    "verification": "short-context update/resume passed"
+    "verification": "Short-context GPU updates and checkpoint resume verified on the pinned veRL 0.10.0.dev commit"
   },
   "episode": {
     "max_context_tokens": 131072,
@@ -20,7 +20,7 @@
   },
   "training": {
     "full_parameter": true,
-    "status": "short-context distributed update and resume passed; full long-horizon integration pending",
+    "status": "short-context distributed FSDP2 training and resume verified on four H100s",
     "algorithm": "grpo",
     "prompts_per_step": 64,
     "learning_rate": 2e-06,

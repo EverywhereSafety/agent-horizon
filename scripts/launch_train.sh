@@ -38,6 +38,7 @@ exec "$python_executable" -m "${LONG_HORIZON_TRAINER_MODULE:-long_horizon_rl.tra
  +data.apply_chat_template_kwargs.enable_thinking=False \
  actor_rollout_ref.model.path="$model_path" \
  actor_rollout_ref.model.use_remove_padding=False \
+ actor_rollout_ref.model.use_fused_kernels=False \
  actor_rollout_ref.model.enable_gradient_checkpointing=True \
  actor_rollout_ref.actor.strategy=fsdp2 \
  actor_rollout_ref.actor.optim.lr=1e-6 \

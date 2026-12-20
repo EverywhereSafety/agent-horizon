@@ -8,14 +8,16 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--output", required=True)
 args = parser.parse_args()
 assert torch.cuda.is_available(), "GPU required"
-assert torch.__version__.startswith("2.11.0"), torch.__version__
+pins = json.loads(
+    (Path(__file__).resolve().parents[2] / "configs/runtime.json").read_text()
+)
+assert torch.__version__ == pins["torch"], torch.__version__
 import apex
 import transformer_engine.pytorch as te
 from megatron.core import parallel_state
 from megatron.core.optimizer import OptimizerConfig
 from verl.workers.engine.megatron.transformer_impl import MegatronEngine
 from megatron.bridge import AutoBridge
-from mbridge import AutoBridge as LegacyBridge
 
 module = te.Linear(64, 64, params_dtype=torch.bfloat16).to("cuda")
 x = torch.randn(16, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -46,7 +48,7 @@ report = {
     "muon_config_fields": [
         name for name in OptimizerConfig.__dataclass_fields__ if name.startswith("muon")
     ],
-    "bridge_classes": [str(AutoBridge), str(LegacyBridge)],
+    "bridge_classes": [str(AutoBridge)],
 }
 path = Path(args.output)
 path.parent.mkdir(parents=True, exist_ok=True)
