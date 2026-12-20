@@ -54,10 +54,22 @@ async def _run_python(
         "/worker.py",
     ]
     runtime = Path(runtime).resolve()
-    if (runtime / "bin/python").exists():
+    executable = runtime / "bin/python"
+    if executable.exists():
         for bind in json.loads(os.environ.get("LONG_HORIZON_SANDBOX_BINDS", "[]")):
             bind_path = Path(bind).resolve(strict=True)
             command += ["--ro-bind", str(bind_path), str(bind_path)]
+        interpreter = executable.resolve()
+        if not interpreter.is_relative_to(runtime) and not interpreter.is_relative_to(
+            Path("/usr")
+        ):
+            # Managed Python virtualenvs link to a base installation outside
+            # /usr. Mount the executable and its runtime libraries at their
+            # original paths without exposing the parent installation directory.
+            command += ["--ro-bind", str(interpreter), str(interpreter)]
+            libraries = interpreter.parent.parent / "lib"
+            if libraries.is_dir():
+                command += ["--ro-bind", str(libraries), str(libraries)]
         command += [
             "--ro-bind",
             str(runtime),
