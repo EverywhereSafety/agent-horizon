@@ -35,3 +35,7 @@ The deterministic saved-rollout test compares full, streaming and scoring-only e
 ```bash
 python -m pytest tests/test_streaming_update.py -q
 ```
+
+## Pack branches from an external harness
+
+Pass the original sampling records as `long_horizon_rl.branch_packing.GenerationEvent` objects to `pack_branches(events, paths, max_paths=...)`. Supply the exact prompt and output IDs, behavior log-probabilities, serving range, execution and generation IDs, parent and role. The packer verifies recorded ancestry and keeps each selected generation's sampled offsets once, including across paths. Independently sampled generations with identical token IDs remain separate samples when their generation identities differ. One segment per kept generation preserves its conditioning. The receipt describes selected paths, policy targets by role and packed tokens. Keep the segments within one native session so GRPO uses its reward once.
