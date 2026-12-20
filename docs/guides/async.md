@@ -23,6 +23,19 @@ prefetch path can fetch beyond that experiment's fixed dataset boundary.
 Drain-only recovery also retains its no-refill contract. Strict-version OPD
 keeps warmup zero.
 
+The GRPO launcher enables native hybrid switching by default. Dedicated rollout GPUs keep serving throughout training. While the actor waits for ready groups, the native policy can lend its GPUs to rollout and then reclaim them for the update. Budget memory on the actor GPUs for the colocated vLLM replicas and keep `actor_rollout_ref.rollout.free_cache_engine=true` so the replicas release memory during training. The actor GPU count must be divisible by the product of rollout tensor, data and pipeline parallel sizes. The launcher enables FSDP parameter and optimizer offload to make room when vLLM wakes again after an update. This trades host transfers for GPU memory.
+
+To use a fixed partition with resident actor state, pass these overrides.
+
+```bash
+bash scripts/train_long_horizon.sh \
+  trainer.v1.separate_async.hybrid_rollout.enable_switch=false \
+  actor_rollout_ref.actor.fsdp_config.param_offload=false \
+  actor_rollout_ref.actor.fsdp_config.optimizer_offload=false
+```
+
+The smoke and OPD launchers use dedicated rollout GPUs by default.
+
 Student vLLM async scheduling and CUDA graphs are separate from this training
 prefetch mechanism. The ordinary launcher enables both; the bounded smoke
 launcher remains a conservative diagnostic baseline. Offload and model/kernel

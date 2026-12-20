@@ -15,7 +15,7 @@ Record GPU utilization with `nvidia-smi --query-gpu=timestamp,index,utilization.
 
 ## One streamed optimizer update
 
-The experimental path uses the dedicated FSDP2 actor pool with resident parameters and optimizer state. It requires one PPO epoch and one local update per weight publication, actor-only vanilla GRPO, and native token-sum loss. Enable streaming explicitly and keep hybrid switching disabled so the actor GPUs stay in training mode. Use rollout correction without batch-wide IS normalization.
+The experimental path uses the dedicated FSDP2 actor pool with resident parameters and optimizer state. It requires one PPO epoch and one local update per weight publication, actor-only vanilla GRPO, and native token-sum loss. Enable streaming explicitly and disable the GRPO launcher's default hybrid switch so the actor GPUs stay in training mode. Use rollout correction without batch-wide IS normalization.
 
 ```bash
 bash scripts/train_long_horizon.sh \
@@ -35,6 +35,18 @@ The deterministic saved-rollout test compares full, streaming and scoring-only e
 ```bash
 python -m pytest tests/test_streaming_update.py -q
 ```
+
+## Compare experiment arms
+
+| Arm | Change to make | Compare |
+| --- | --- | --- |
+| E0 | Default long-horizon launcher with the timeline enabled | Ready-group tail, scoring time, GPU activity, optimizer wall time and tokens per GPU-hour |
+| E1 | Add [committed timeout scores](environments.md#score-committed-progress-at-the-wall-clock-deadline) to the same workload | Valid partial rewards, admitted and consumed executions, complete submission and strict success on validation |
+| E2 | Compare whole-batch reference, scoring-only prefetch and early backward | Group membership and version distribution first, then GPU idle time and effective throughput |
+| E3 | Compare the default native hybrid switch with `trainer.v1.separate_async.hybrid_rollout.enable_switch=false` on the same workload | Net utilization and throughput after drain and synchronization costs |
+| E4 | On a harness with shared generations, vary its path budget | Policy targets retained by role, packed tokens, forward/backward time and fixed validation |
+
+Keep the run manifest, model and dataset revisions, exact selected samples, allocation, timelines and validation metrics for each arm. A stream can reserve a newer ready group before an older group finishes. Compare this admission difference explicitly when the online arms do not select the same rows. Native hybrid switching has its own resource requirements and metrics. A multi-island comparison additionally needs sufficient separate trainer and rollout capacity.
 
 ## Pack branches from an external harness
 

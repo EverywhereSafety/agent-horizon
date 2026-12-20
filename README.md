@@ -77,6 +77,8 @@ own task. [Runtime setup](docs/reference/runtime-checks.md) covers dependencies 
 qualification; [backend compatibility](docs/reference/architecture.md#backend-compatibility)
 describes the current model adapter.
 
+The standard GRPO launcher enables [native hybrid GPU switching](docs/guides/async.md) alongside rollout prefetch. Tasks with a committed-state grader can enable [timeout scoring](docs/guides/environments.md#score-committed-progress-at-the-wall-clock-deadline). Use the [throughput guide](docs/guides/throughput.md) to capture rollout and learner timelines or try group-streamed updates on a fixed GPU partition.
+
 Configure episode limits in [agent_long_horizon.yaml](configs/agent_long_horizon.yaml):
 
 ```yaml
@@ -110,11 +112,7 @@ contains the bridge and setup commands; the core framework remains task-independ
 
 ## Documentation
 
-[Environment interface](docs/guides/environments.md) ·
-[Context and memory](docs/guides/context.md) ·
-[Async integration](docs/guides/async.md) ·
-[Recovery](docs/guides/recovery.md) ·
-[Architecture](docs/reference/architecture.md) · [All docs](docs/README.md)
+[Environment interface](docs/guides/environments.md) · [Context and memory](docs/guides/context.md) · [Async integration](docs/guides/async.md) · [Recovery](docs/guides/recovery.md) · [Throughput and streaming updates](docs/guides/throughput.md) · [Architecture](docs/reference/architecture.md) · [All docs](docs/README.md)
 
 ## Related frameworks
 
