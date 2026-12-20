@@ -3,6 +3,7 @@
 import logging
 import os
 import time
+from long_horizon_rl.timeline import record_event
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -18,8 +19,20 @@ class ProgressMixin:
             time.time(),
         )
         try:
+            record_event(
+                "learner_stage_started",
+                step=self.global_steps,
+                stage=stage,
+                trigger=getattr(self, "local_trigger_step", 0),
+            )
             result = call(*args, **kwargs)
         except BaseException:
+            record_event(
+                "learner_stage_failed",
+                step=self.global_steps,
+                stage=stage,
+                trigger=getattr(self, "local_trigger_step", 0),
+            )
             logger.exception(
                 "LONG_HORIZON_STAGE failed step=%s stage=%s", self.global_steps, stage
             )
@@ -31,9 +44,20 @@ class ProgressMixin:
             time.monotonic() - start,
             time.time(),
         )
+        record_event(
+            "learner_stage_finished",
+            step=self.global_steps,
+            stage=stage,
+            trigger=getattr(self, "local_trigger_step", 0),
+            seconds=time.monotonic() - start,
+        )
         return result
 
     def _compute_old_log_prob(self, batch, metrics):
+        if self.config.trainer.get("verify_rollout_provenance", False):
+            from .verify_queue_v1 import verify_queue_batch
+
+            self._stage_call("queue_provenance", verify_queue_batch, batch)
         return self._stage_call(
             "old_log_prob", super()._compute_old_log_prob, batch, metrics
         )
@@ -51,7 +75,15 @@ class ProgressMixin:
             rows,
             minibatch_rows,
         )
-        return self._stage_call("update_actor", super()._update_actor, batch, metrics)
+        result = self._stage_call("update_actor", super()._update_actor, batch, metrics)
+        if getattr(self, "_last_batch_lineage_step", None) == self.global_steps:
+            record_event(
+                "actor_consumed",
+                step=self.global_steps,
+                trigger=getattr(self, "local_trigger_step", 0),
+                lineage=self._last_batch_lineage[-1],
+            )
+        return result
 
     def _save_checkpoint(self):
         from omegaconf import open_dict

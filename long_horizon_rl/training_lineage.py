@@ -31,8 +31,13 @@ def training_lineage(keys, counts, records, extras=()):
         "policy_segments": {key: count for key, count in zip(keys, counts) if count},
     }
     timeout_segments = {}
+    episode_uids = set()
     for key, count, extra in zip(keys, counts, extras):
-        if count and isinstance(extra, dict) and extra.get("timeout_assessment"):
+        if not count or not isinstance(extra, dict):
+            continue
+        if extra.get("trajectory_uid"):
+            episode_uids.add(extra["trajectory_uid"])
+        if extra.get("timeout_assessment"):
             timeout_segments[key] = {
                 "trajectory_uid": extra["trajectory_uid"],
                 "segment_uid": extra["segment_uid"],
@@ -41,4 +46,6 @@ def training_lineage(keys, counts, records, extras=()):
             }
     if timeout_segments:
         receipt["timeout_segments"] = timeout_segments
+    if episode_uids:
+        receipt["episode_uids"] = sorted(episode_uids)
     return receipt

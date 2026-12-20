@@ -50,3 +50,72 @@ class ProvenanceCheck(unittest.TestCase):
             rows[0][field] = value
             with self.assertRaises(ValueError):
                 check_segments(rows, deepcopy(segments))
+
+
+def test_queue_provenance_checks_actual_rows_and_admission_tags(tmp_path, monkeypatch):
+    from dataclasses import asdict
+    import importlib.util
+    import json
+    from pathlib import Path
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import pytest
+    import torch
+
+    segment = Segment([10])
+    segment.append([20], 1, [-0.25], 3, 4)
+    segment.append([21], 0, [0.0], -1)
+    row = {
+        "input_ids": [10],
+        "output_ids": [20],
+        "log_probs": [-0.25],
+        "served_version": 3,
+        "max_served_version": 4,
+    }
+    audit = tmp_path / "trajectory.jsonl"
+    audit.write_text(json.dumps(row) + "\n")
+    cache = {
+        "result": {"trajectory_uid": "g/0", "segments": [asdict(segment)]},
+        "summary": {"min_served_version": 3, "max_served_version": 4},
+    }
+    audit.with_suffix(".replay.json").write_text(json.dumps(cache))
+    fields = {
+        "prompts": torch.tensor([[10]]),
+        "responses": torch.tensor([[20, 21]]),
+        "response_mask": torch.tensor([[1, 0]]),
+        "rollout_log_probs": torch.tensor([[-0.25, 0.0]]),
+        "extra_fields": [
+            {
+                "trajectory_uid": "g/0",
+                "segment_uid": "g/0/turn-0",
+                "audit_path": str(audit),
+                "min_global_steps": 3,
+                "max_global_steps": 4,
+                "generation_version_ranges": segment.generation_version_ranges,
+            }
+        ],
+    }
+    queue = ModuleType("transfer_queue")
+    queue.kv_batch_get = lambda **kwargs: fields
+    utils = ModuleType("verl.utils.tensordict_utils")
+    utils.get_non_tensor_data = lambda data, key, default: data.get(key, default)
+    monkeypatch.setitem(sys.modules, queue.__name__, queue)
+    monkeypatch.setitem(sys.modules, utils.__name__, utils)
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "long_horizon_rl/adapters/verify_queue_v1.py"
+    )
+    spec = importlib.util.spec_from_file_location("test_queue_provenance", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    tag = {"min_global_steps": 3, "max_global_steps": 4}
+    batch = SimpleNamespace(keys=["g_0_0"], tags=[tag], partition_id="train")
+    module.verify_queue_batch(batch)
+    fields["response_mask"][0, 1] = 1
+    with pytest.raises(ValueError, match="provenance changed"):
+        module.verify_queue_batch(batch)
+    fields["response_mask"][0, 1] = 0
+    tag["max_global_steps"] = 5
+    with pytest.raises(ValueError, match="provenance changed"):
+        module.verify_queue_batch(batch)

@@ -31,12 +31,18 @@ def stage_intervals(log):
 def gpu_samples(path, timezone):
     samples = {}
     with Path(path).open() as stream:
-        reader = csv.reader(stream)
-        next(reader)
+        reader = csv.DictReader(stream, skipinitialspace=True)
+        columns = {
+            name.split()[0]: name for name in (reader.fieldnames or ()) if name.strip()
+        }
+        required = ("timestamp", "index", "utilization.gpu")
+        if any(name not in columns for name in required):
+            raise ValueError("GPU CSV requires timestamp, index and utilization.gpu")
         for row in reader:
-            if len(row) != 5:
+            values = [row[columns[name]] for name in required]
+            if any(not value or not value.strip() for value in values):
                 continue
-            stamp, index, uuid, utilization, memory = (part.strip() for part in row)
+            stamp, index, utilization = (value.strip() for value in values)
             when = (
                 datetime.strptime(stamp, "%Y/%m/%d %H:%M:%S.%f")
                 .replace(tzinfo=ZoneInfo(timezone))
@@ -50,23 +56,45 @@ def gpu_samples(path, timezone):
 
 
 def summarize(intervals, samples, trainer_index, gpu_count, threshold):
+    trainer_indices = (
+        {trainer_index} if isinstance(trainer_index, int) else set(trainer_index)
+    )
     result = []
     for step, stage, start, end in intervals:
-        if stage not in ("old_log_prob", "update_actor"):
+        if stage not in (
+            "old_log_prob",
+            "update_actor",
+            "stream_backward",
+            "stream_optimizer",
+            "sync_weights",
+        ):
             continue
         selected = [
             values
             for stamp, values in samples.items()
             if start <= stamp <= end
             and len(values) == gpu_count
-            and trainer_index in values
+            and trainer_indices <= values.keys()
         ]
-        active = [values for values in selected if values[trainer_index] >= threshold]
+        active = [
+            values
+            for values in selected
+            if any(values[index] >= threshold for index in trainer_indices)
+        ]
+        rollout_active = [
+            values
+            for values in selected
+            if any(
+                value >= threshold
+                for index, value in values.items()
+                if index not in trainer_indices
+            )
+        ]
         overlap = sum(
             any(
                 value >= threshold
                 for index, value in values.items()
-                if index != trainer_index
+                if index not in trainer_indices
             )
             for values in active
         )
@@ -77,6 +105,18 @@ def summarize(intervals, samples, trainer_index, gpu_count, threshold):
                 "seconds": end - start,
                 "samples": len(selected),
                 "trainer_active_samples": len(active),
+                "rollout_active_samples": len(rollout_active),
+                "trainer_active_device_samples": sum(
+                    values[index] >= threshold
+                    for values in selected
+                    for index in trainer_indices
+                ),
+                "rollout_active_device_samples": sum(
+                    value >= threshold
+                    for values in selected
+                    for index, value in values.items()
+                    if index not in trainer_indices
+                ),
                 "overlap_samples": overlap,
                 "overlap_fraction_of_trainer_active": (
                     overlap / len(active) if active else None
@@ -91,7 +131,7 @@ def main():
     parser.add_argument("--log", required=True)
     parser.add_argument("--gpu-csv", required=True)
     parser.add_argument("--gpu-timezone", required=True)
-    parser.add_argument("--trainer-index", type=int, required=True)
+    parser.add_argument("--trainer-index", type=int, action="append", required=True)
     parser.add_argument("--gpu-count", type=int, default=4)
     parser.add_argument("--threshold", type=float, default=20)
     parser.add_argument("--output")
@@ -100,9 +140,12 @@ def main():
     if not stages:
         raise SystemExit("No completed timestamped stages; overlap is unqualified")
     report = {
-        "scope": "GPU activity during explicit old-logprob/actor stages; not Tensor Core efficiency",
+        "scope": "GPU activity during explicit scoring, actor and synchronization stages",
         "gpu_timezone": args.gpu_timezone,
-        "trainer_index": args.trainer_index,
+        "trainer_index": (
+            args.trainer_index[0] if len(args.trainer_index) == 1 else None
+        ),
+        "trainer_indices": args.trainer_index,
         "threshold_percent": args.threshold,
         "stages": summarize(
             stages,

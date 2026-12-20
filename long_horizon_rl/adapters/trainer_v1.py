@@ -1,5 +1,6 @@
 """Native separate_async trainer with trajectory-normalized policy gradients."""
 
+import json
 import torch
 import transfer_queue as tq
 from verl.trainer.ppo.v1 import register_trainer
@@ -10,6 +11,7 @@ from verl.utils.tensordict_utils import (
 )
 from long_horizon_rl.trajectory_weighting import trajectory_weights
 from long_horizon_rl.training_lineage import training_lineage
+from long_horizon_rl.timeline import record_event, timeline_enabled
 from .progress import ProgressMixin
 from .separate_lifecycle import DedicatedRolloutLifecycleMixin
 
@@ -36,6 +38,32 @@ class TrajectoryTrainer(
         config.trainer.v1.trainer_mode = "separate_async"
         super().__init__(config)
 
+    def _build_replay_buffer(self):
+        sampler = self.config.trainer.v1.sampler
+        if timeline_enabled() and not (sampler.get("custom_sampler") or {}).get("path"):
+            from .replay_v1 import build_horizon_replay
+
+            return build_horizon_replay(self)
+        return super()._build_replay_buffer()
+
+    def _submit_batch_to_rollout(self, batch):
+        if timeline_enabled():
+            uids = get_non_tensor_data(batch, "uid", [])
+            records = get_non_tensor_data(batch, "record_json", [])
+            if hasattr(uids, "tolist"):
+                uids = uids.tolist()
+            if hasattr(records, "tolist"):
+                records = records.tolist()
+            for uid, record in zip(uids, records):
+                record_event(
+                    "group_dispatched",
+                    group_uid=uid,
+                    partition="train",
+                    dispatch_version=self.global_steps,
+                    prompt_uid=json.loads(record)["prompt_uid"],
+                )
+        return super()._submit_batch_to_rollout(batch)
+
     def _init_resource_pool_mgr(self):
         super()._init_resource_pool_mgr()
         if self.config.trainer.get("model_aware_microbatching", False):
@@ -58,6 +86,32 @@ class TrajectoryTrainer(
                     self.role_worker_mapping[role] = ray.remote(
                         ModelAwareActorRolloutRefWorker
                     )
+
+    def _balance_batch(self, batch, metrics, *args, **kwargs):
+        balance = super()._balance_batch
+        if timeline_enabled():
+            return self._stage_call("pack", balance, batch, metrics, *args, **kwargs)
+        return balance(batch, metrics, *args, **kwargs)
+
+    def on_step_end(self):
+        if timeline_enabled():
+            return self._stage_call("sync_weights", super().on_step_end)
+        return super().on_step_end()
+
+    def _timed_switch_to_trainer(self):
+        if timeline_enabled():
+            return self._stage_call(
+                "switch_to_trainer", super()._timed_switch_to_trainer
+            )
+        return super()._timed_switch_to_trainer()
+
+    def switch_to_rollout(self, *, already_registered=False):
+        switch = super().switch_to_rollout
+        if timeline_enabled():
+            return self._stage_call(
+                "switch_to_rollout", switch, already_registered=already_registered
+            )
+        return switch(already_registered=already_registered)
 
     def fit(self, agent_loop_manager):
         if self.config.trainer.get("live_abort_probe", False):
@@ -93,8 +147,6 @@ class TrajectoryTrainer(
             records = records.tolist()
         if records is None:
             raise ValueError("single-pass experiment requires logical record IDs")
-        import json
-
         self._single_pass_guard.admit([json.loads(r)["prompt_uid"] for r in records])
         return batch
 
