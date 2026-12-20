@@ -3,7 +3,7 @@
 import json
 
 
-def training_lineage(keys, counts, records):
+def training_lineage(keys, counts, records, extras=()):
     if len(keys) != len(counts) or len(records) != len(keys):
         raise ValueError("training lineage rows are unaligned")
     prompts = set()
@@ -23,10 +23,22 @@ def training_lineage(keys, counts, records):
         native_prompts.add(parts[0])
         trajectories.add(tuple(parts[:2]))
         tokens += count
-    return {
+    receipt = {
         "prompt_uids": sorted(prompts),
         "native_prompt_uids": sorted(native_prompts),
         "policy_trajectories": len(trajectories),
         "policy_tokens": tokens,
         "policy_segments": {key: count for key, count in zip(keys, counts) if count},
     }
+    timeout_segments = {}
+    for key, count, extra in zip(keys, counts, extras):
+        if count and isinstance(extra, dict) and extra.get("timeout_assessment"):
+            timeout_segments[key] = {
+                "trajectory_uid": extra["trajectory_uid"],
+                "segment_uid": extra["segment_uid"],
+                "audit_path": extra["audit_path"],
+                **extra["timeout_assessment"],
+            }
+    if timeout_segments:
+        receipt["timeout_segments"] = timeout_segments
+    return receipt

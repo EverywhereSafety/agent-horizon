@@ -129,6 +129,7 @@ checks. Core code discovers the entry point without importing task-specific modu
 | `snapshot()` / `restore(state)` | Preserve task/tool state when continuation is enabled |
 | `context_update()` | Optional hook when query friction is enabled |
 | `finalize(reason)` | Optional scoring for turn/generation/context-limit exits |
+| `score_timeout(snapshot)` | Optional async static method that grades a committed snapshot after the execution environment has closed |
 
 Episode operations support synchronous or awaitable results. Serving adapters
 await `start()`; implement it as an async method, as `IsolatedEnvironment` does.
@@ -149,6 +150,30 @@ Snapshots must cover all state needed to continue the episode. Memory and traini
 segments are managed by the episode runtime; context clears retain the task state.
 Recoverable model errors should return `error` with `done: false`. Worker exits,
 transport errors and uncertain RPC deadlines must remain infrastructure failures.
+
+### Score committed progress at the wall-clock deadline
+
+Set both budgets under `episode_config` in the agent YAML. The following settings can go in `configs/agent_long_horizon.yaml`.
+
+```yaml
+episode_config:
+  episode_timeout_seconds: 1800
+  timeout_scoring_seconds: 20
+```
+
+Implement the hook on the installed environment plugin. This example grades a counter whose `snapshot()` captures `value` and `target`.
+
+```python
+@staticmethod
+async def score_timeout(snapshot):
+    return snapshot["value"] / snapshot["target"]
+```
+
+Use only the snapshot and immutable grading inputs. Return a finite numeric reward, including `0.0` when appropriate. Use the same reward scale as completed episodes. The timeout path rejects magnitudes above `2**48` to leave headroom for float32 GRPO reductions. Async grader I/O must propagate cancellation and clean up before returning. Optionally put an immutable `timeout_scorer_version` in the query record to bind replay to a particular grader revision.
+
+For a `dynamic` record, implement a synchronous `Env.score_timeout(self)` in `latent_dynamics`. Agent Horizon restores the committed state into a fresh bubblewrap worker and calls the method there. The scoring deadline covers worker startup, restoration and grading. A record without the method follows the typed timeout failure path. The grader can read the restored environment and its declared globals, including the database.
+
+An episode can be graded after its own deadline once continuation has committed a snapshot with policy tokens. The production adapter saves every ten completed nonterminal turns. A deadline before the first save, an unavailable grader or a failed assessment leaves a typed episode timeout. See the [recovery guide](recovery.md#timeout-assessment-and-audit) for replay and diagnostics.
 
 ## Reuse shared tools
 

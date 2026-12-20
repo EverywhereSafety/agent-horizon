@@ -2,10 +2,12 @@ import json
 import asyncio
 import tempfile
 import unittest
+from types import SimpleNamespace
 from long_horizon_rl.group_selection import (
     CancellationLedger,
     CancelledTrajectory,
     select_attempts,
+    valid_episode_outputs,
 )
 
 
@@ -121,3 +123,29 @@ def test_insufficient_group_surfaces_candidate_error(tmp_path):
     assert isinstance(caught.value.__cause__, TypeError)
     receipt = json.loads((tmp_path / "a.failure.json").read_text())
     assert "TypeError: duplicate tools argument" in receipt["traceback"]
+
+
+def test_timeout_admission_requires_opt_in_score_and_policy_targets():
+    output = SimpleNamespace(
+        extra_fields={
+            "termination": "episode_timeout",
+            "timeout_assessment": {
+                "reward_valid": True,
+                "assessment_state_ref": "committed-state",
+                "committed_audit_offset": 8,
+            },
+        },
+        reward_score=0.0,
+        response_mask=[1, 0],
+    )
+    assert not valid_episode_outputs([output])
+    assert valid_episode_outputs([output], accept_scored_timeouts=True)
+    for reward in (None, float("nan"), float("inf"), 1e100, -1e100):
+        output.reward_score = reward
+        assert not valid_episode_outputs([output], accept_scored_timeouts=True)
+    output.reward_score = 0.5
+    output.response_mask = [0]
+    assert not valid_episode_outputs([output], accept_scored_timeouts=True)
+    output.response_mask = [1]
+    output.extra_fields["timeout_assessment"]["reward_valid"] = False
+    assert not valid_episode_outputs([output], accept_scored_timeouts=True)

@@ -177,6 +177,7 @@ class FeedbackTests(unittest.IsolatedAsyncioTestCase):
         for key in (
             "enable_thinking",
             "episode_timeout_seconds",
+            "timeout_scoring_seconds",
             "context_feedback_enabled",
             "context_warning_margin_tokens",
             "context_memory_title_limit",

@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import time
 import json
 import math
@@ -8,7 +9,13 @@ from .memory import operate, operate_notes
 from .context_feedback import warning_notice, clear_notice
 from pathlib import Path
 from dataclasses import asdict
-from .contracts import Segment, EpisodeResult
+from .contracts import MAX_TIMEOUT_REWARD, Segment, EpisodeResult
+from .sandbox import (
+    IsolatedEnvironment,
+    SandboxInvalidTimeoutScore,
+    SandboxTimeoutScoreUnavailable,
+)
+from .timeline import measure
 
 
 async def _run_episode(
@@ -22,6 +29,8 @@ async def _run_episode(
     audit_path=None,
     continuation=None,
     checkpoint_interval=10,
+    restored=None,
+    timings=None,
 ):
     """Backend generates exact IDs + probabilities; text is only a tool parser sidecar.
 
@@ -77,7 +86,6 @@ async def _run_episode(
 
     segment = None
     start_turn = 0
-    restored = continuation.load() if continuation is not None else None
     if restored:
         elapsed_before = restored.get("elapsed_seconds", 0.0)
         memory = restored["memory"]
@@ -212,11 +220,16 @@ async def _run_episode(
             if segment is None:
                 segment = Segment(list(ids), turn_start=turn)
                 segments.append(segment)
-            generation = await backend.generate(
-                ids, cap, dispatch_version, trajectory_uid, turn
-            )
+            with measure(timings, "generation"):
+                generation = await backend.generate(
+                    ids, cap, dispatch_version, trajectory_uid, turn
+                )
             generation.validate(cap)
             generated_tokens += len(generation.token_ids)
+            if timings is not None:
+                timings["sampled_tokens"] = timings.get("sampled_tokens", 0) + len(
+                    generation.token_ids
+                )
             segment.append(
                 generation.token_ids,
                 1,
@@ -261,9 +274,10 @@ async def _run_episode(
                         )
                         memory_changed = True
                     else:
-                        reply = env.step(action)
-                        if inspect.isawaitable(reply):
-                            reply = await reply
+                        with measure(timings, "tools"):
+                            reply = env.step(action)
+                            if inspect.isawaitable(reply):
+                                reply = await reply
                 except (ValueError, KeyError, TypeError) as exc:
                     reply = {"error": str(exc), "done": False}
                 observations.append(reply)
@@ -368,9 +382,10 @@ async def _run_episode(
             "context_overflow",
             "immutable_context_overflow",
         ) and callable(finalize):
-            outcome = finalize(reason)
-            if inspect.isawaitable(outcome):
-                outcome = await outcome
+            with measure(timings, "grading"):
+                outcome = finalize(reason)
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
             reward = float(outcome["reward"])
             if not math.isfinite(reward):
                 raise ValueError("nonfinite finalization reward")
@@ -378,11 +393,6 @@ async def _run_episode(
     finally:
         if audit_file is not None:
             audit_file.close()
-        cleanup = env.close()
-        if inspect.isawaitable(cleanup):
-            await cleanup
-    if continuation is not None:
-        continuation.complete()
     for s in segments:
         s.validate()
     return EpisodeResult(
@@ -404,7 +414,136 @@ async def _run_episode(
 
 
 class EpisodeDeadlineExceeded(RuntimeError):
-    """Wall-clock budget exhausted; never a successful training trajectory."""
+    """Wall-clock budget exhausted without a usable committed score."""
+
+    def __init__(self, message, timeout_assessment=None):
+        super().__init__(message)
+        self.timeout_assessment = timeout_assessment
+
+
+class _WallClockTimeout(Exception):
+    pass
+
+
+async def _with_deadline(coro, seconds):
+    # Waiting on the task separates our timer from TimeoutError raised by an
+    # environment or serving RPC. Drain cancellation before using its state.
+    task = asyncio.create_task(coro)
+    done = ()
+    try:
+        done, _ = await asyncio.wait({task}, timeout=seconds)
+        if done:
+            return task.result()
+    finally:
+        if not done:
+            task.cancel()
+            (outcome,) = await asyncio.gather(task, return_exceptions=True)
+            if isinstance(outcome, BaseException) and not isinstance(
+                outcome, asyncio.CancelledError
+            ):
+                raise outcome
+    raise _WallClockTimeout
+
+
+async def _score_committed_timeout(
+    record, uid, dispatch_version, env, seconds, audit_path, continuation, elapsed
+):
+    assessment = {"reward_valid": False}
+
+    def reject(reason, exc=None):
+        assessment["failure_reason"] = reason
+        raise EpisodeDeadlineExceeded(
+            f"episode wall-clock deadline exceeded ({reason})", assessment
+        ) from exc
+
+    state = continuation.load() if continuation is not None else None
+    if not state or state.get("environment") is None:
+        reject("no_committed_state")
+    # A retry after an interrupted assessment still has an exhausted execution
+    # budget. The boundary and its audit offset stay unchanged.
+    if state["elapsed_seconds"] < elapsed:
+        state["elapsed_seconds"] = elapsed
+        continuation.save(state)
+    offset = state["audit_offset"]
+    assessment.update(
+        assessment_state_ref=hashlib.sha256(
+            json.dumps(
+                [
+                    uid,
+                    continuation.fingerprint,
+                    state["next_turn"],
+                    offset,
+                    state["environment"],
+                ],
+                sort_keys=True,
+            ).encode()
+        ).hexdigest(),
+        committed_audit_offset=offset,
+        committed_next_turn=state["next_turn"],
+        committed_generated_tokens=state.get("generated_tokens"),
+    )
+    if "timeout_scorer_version" in record:
+        assessment["scorer_version"] = record["timeout_scorer_version"]
+    segments = [Segment(**s) for s in state["segments"]]
+    for segment in segments:
+        segment.validate()
+    policy_tokens = sum(sum(segment.response_mask) for segment in segments)
+    if not policy_tokens:
+        reject("no_policy_targets")
+    # Requiring a static hook gives the scorer the committed state while
+    # keeping the closed execution instance out of its inputs.
+    if isinstance(env, IsolatedEnvironment):
+        score = env.score_committed_timeout
+    else:
+        hook = inspect.getattr_static(type(env), "score_timeout", None)
+        if not isinstance(hook, staticmethod) or not inspect.iscoroutinefunction(
+            hook.__func__
+        ):
+            reject("scorer_unavailable")
+        score = hook.__func__
+    started = time.monotonic()
+    try:
+        reward = await _with_deadline(score(state["environment"]), seconds)
+    except _WallClockTimeout as exc:
+        reject("scoring_timeout", exc)
+    except SandboxTimeoutScoreUnavailable as exc:
+        reject("scorer_unavailable", exc)
+    except SandboxInvalidTimeoutScore as exc:
+        reject(str(exc), exc)
+    except Exception as exc:
+        reject("scoring_error", exc)
+    finally:
+        assessment["evaluation_seconds"] = time.monotonic() - started
+    if isinstance(reward, bool) or not isinstance(reward, (int, float)):
+        reject("invalid_reward")
+    try:
+        reward = float(reward)
+    except OverflowError:
+        reject("nonfinite_reward")
+    if not math.isfinite(reward):
+        reject("nonfinite_reward")
+    if abs(reward) > MAX_TIMEOUT_REWARD:
+        reject("reward_out_of_range")
+    assessment["committed_generated_tokens"] = state.get(
+        "generated_tokens", policy_tokens
+    )
+    assessment["reward_valid"] = True
+    return EpisodeResult(
+        prompt_uid=record["prompt_uid"],
+        trajectory_uid=uid,
+        dispatch_version=dispatch_version,
+        segments=segments,
+        reward=reward,
+        termination="episode_timeout",
+        turns=state["turns"],
+        context_clears=state["clears"],
+        audit=state["audit"],
+        memory=state["memory"],
+        audit_path=str(audit_path) if audit_path else None,
+        generated_tokens=assessment["committed_generated_tokens"],
+        tool_error_count=state.get("tool_error_count", 0),
+        timeout_assessment=assessment,
+    )
 
 
 async def run_episode(
@@ -418,52 +557,110 @@ async def run_episode(
     audit_path=None,
     continuation=None,
     checkpoint_interval=10,
+    timings=None,
 ):
-    limit = getattr(config, "episode_timeout_seconds", None)
-    previous = continuation.load() if continuation is not None else None
-    elapsed = previous.get("elapsed_seconds", 0.0) if previous else 0.0
+    limit = config.episode_timeout_seconds
     started = time.monotonic()
-    args = (record, trajectory_uid, dispatch_version, backend, tokenizer, env, config)
-    kwargs = dict(
-        audit_path=audit_path,
-        continuation=continuation,
-        checkpoint_interval=checkpoint_interval,
-    )
-    try:
-        if limit is None:
-            return await _run_episode(*args, **kwargs)
-        remaining = limit - elapsed
-        if remaining <= 0:
+    elapsed = 0.0
+    close_started = False
+    closed = False
+
+    async def close_environment():
+        nonlocal close_started, closed
+        close_started = True
+        with measure(timings, "cleanup"):
             cleanup = env.close()
             if inspect.isawaitable(cleanup):
                 await cleanup
-            raise EpisodeDeadlineExceeded("episode deadline exhausted before resume")
+        closed = True
+
+    async def execute(previous):
         try:
-            return await asyncio.wait_for(_run_episode(*args, **kwargs), remaining)
-        except asyncio.TimeoutError as exc:
-            if time.monotonic() - started < remaining:
-                raise
-            raise EpisodeDeadlineExceeded(
-                "episode wall-clock deadline exceeded"
-            ) from exc
-    except (EpisodeDeadlineExceeded, asyncio.CancelledError) as exc:
-        if audit_path is not None:
-            path = Path(audit_path).with_suffix(".termination.json")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps(
-                    {
-                        "trajectory_uid": trajectory_uid,
-                        "termination": (
-                            "episode_timeout"
-                            if isinstance(exc, EpisodeDeadlineExceeded)
-                            else "cancelled"
-                        ),
-                        "elapsed_seconds": elapsed + time.monotonic() - started,
-                    }
-                )
-                + "\n"
+            return await _run_episode(
+                record,
+                trajectory_uid,
+                dispatch_version,
+                backend,
+                tokenizer,
+                env,
+                config,
+                audit_path,
+                continuation,
+                checkpoint_interval,
+                previous,
+                timings,
             )
-            tmp.replace(path)
+        finally:
+            await close_environment()
+
+    def receipt(termination, assessment=None):
+        if audit_path is None:
+            return
+        path = Path(audit_path).with_suffix(".termination.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "trajectory_uid": trajectory_uid,
+                    "termination": termination,
+                    "elapsed_seconds": elapsed + time.monotonic() - started,
+                    **({"timeout_assessment": assessment} if assessment else {}),
+                },
+                allow_nan=False,
+            )
+            + "\n"
+        )
+        tmp.replace(path)
+
+    try:
+        exhausted = None
+        try:
+            previous = continuation.load() if continuation is not None else None
+        except BaseException:
+            await close_environment()
+            raise
+        elapsed = previous.get("elapsed_seconds", 0.0) if previous else 0.0
+        remaining = None if limit is None else limit - elapsed
+        if remaining is None:
+            result = await execute(previous)
+        elif remaining <= 0:
+            await close_environment()
+            exhausted = "episode deadline exhausted before resume"
+        else:
+            try:
+                result = await _with_deadline(execute(previous), remaining)
+            except _WallClockTimeout:
+                exhausted = "episode wall-clock deadline exceeded"
+            finally:
+                if not close_started:
+                    await close_environment()
+        if exhausted is not None:
+            if config.timeout_scoring_seconds is None:
+                raise EpisodeDeadlineExceeded(exhausted)
+            if not closed:
+                raise EpisodeDeadlineExceeded(
+                    exhausted,
+                    {"reward_valid": False, "failure_reason": "cleanup_interrupted"},
+                )
+            with measure(timings, "grading"):
+                result = await _score_committed_timeout(
+                    record,
+                    trajectory_uid,
+                    dispatch_version,
+                    env,
+                    config.timeout_scoring_seconds,
+                    audit_path,
+                    continuation,
+                    max(limit, elapsed),
+                )
+            receipt("episode_timeout", result.timeout_assessment)
+        elif continuation is not None:
+            continuation.complete()
+        return result
+    except EpisodeDeadlineExceeded as exc:
+        receipt("episode_timeout", exc.timeout_assessment)
+        raise
+    except asyncio.CancelledError:
+        receipt("cancelled")
         raise

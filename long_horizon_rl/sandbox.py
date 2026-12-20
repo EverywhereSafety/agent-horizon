@@ -24,6 +24,14 @@ class SandboxRPCProtocolError(SandboxError):
     pass
 
 
+class SandboxTimeoutScoreUnavailable(SandboxError):
+    pass
+
+
+class SandboxInvalidTimeoutScore(SandboxError):
+    pass
+
+
 class IsolatedEnvironment:
     """One networkless bubblewrap process per trajectory, with RPC deadlines.
 
@@ -209,6 +217,22 @@ class IsolatedEnvironment:
         if self.workspace is not None:
             self.workspace.restore(files or {})
         return result
+
+    async def score_committed_timeout(self, state):
+        # Grade in a new sandbox. The original worker may have mutated the
+        # environment after this snapshot, and has already been reaped.
+        grader = type(self)(self.record, timeout=self.timeout)
+        try:
+            await grader.start()
+            await grader.restore(state)
+            result = await grader.rpc({"op": "score_timeout"})
+            if result["status"] == "scorer_unavailable":
+                raise SandboxTimeoutScoreUnavailable()
+            if result["status"] != "valid":
+                raise SandboxInvalidTimeoutScore(result["status"])
+            return result["reward"]
+        finally:
+            await grader.close()
 
     async def close(self):
         if self.process is not None:

@@ -6,9 +6,37 @@ import os
 import traceback
 from pathlib import Path
 
+from .contracts import MAX_TIMEOUT_REWARD
+
 
 class CancelledTrajectory(RuntimeError):
     pass
+
+
+def valid_episode_outputs(outputs, *, accept_scored_timeouts=False):
+    if not outputs:
+        return False
+    final = outputs[-1]
+    termination = final.extra_fields["termination"]
+    if termination in ("terminal", "turn_limit", "generation_limit"):
+        return True
+    if termination != "episode_timeout" or not accept_scored_timeouts:
+        return False
+    assessment = final.extra_fields.get("timeout_assessment") or {}
+    reward = final.reward_score
+    offset = assessment.get("committed_audit_offset")
+    return (
+        assessment.get("reward_valid") is True
+        and bool(assessment.get("assessment_state_ref"))
+        and type(offset) is int
+        and offset >= 0
+        and reward is not None
+        and abs(reward) <= MAX_TIMEOUT_REWARD
+        and all(
+            any(output.response_mask) and output.reward_score == reward
+            for output in outputs
+        )
+    )
 
 
 class CancellationLedger:

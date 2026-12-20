@@ -116,6 +116,20 @@ def handle(request):
         if enabled and callable(hook):
             return {"applied": True, "result": hook()}
         return {"applied": False}
+    if op == "score_timeout":
+        score = getattr(namespace["env"], "score_timeout", None)
+        if not callable(score):
+            return {"status": "scorer_unavailable"}
+        reward = score()
+        if isinstance(reward, bool) or not isinstance(reward, (int, float)):
+            return {"status": "invalid_reward"}
+        try:
+            reward = float(reward)
+        except OverflowError:
+            return {"status": "nonfinite_reward"}
+        if not math.isfinite(reward):
+            return {"status": "nonfinite_reward"}
+        return {"status": "valid", "reward": reward}
     if op == "action":
         action = request["action"]
         name = action["tool"]

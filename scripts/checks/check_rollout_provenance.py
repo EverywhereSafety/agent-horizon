@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from long_horizon_rl.contracts import Segment
-from long_horizon_rl.diagnostics.provenance_check import check_segments
+from long_horizon_rl.diagnostics.provenance_check import check_segments, read_audit_rows
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--audit-dir", type=Path, required=True)
@@ -19,10 +19,10 @@ for cache in sorted(args.audit_dir.glob("*.replay.json")):
     try:
         state = json.loads(cache.read_text())["result"]
         segments = [Segment(**s) for s in state["segments"]]
+        assessment = state.get("timeout_assessment")
+        offset = assessment["committed_audit_offset"] if assessment else None
         with audit.open() as handle:
-            result = check_segments(
-                (json.loads(line) for line in handle if line.strip()), segments
-            )
+            result = check_segments(read_audit_rows(handle, offset), segments)
         reports.append(
             {"trajectory": state["trajectory_uid"], "status": "pass", **result}
         )

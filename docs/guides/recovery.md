@@ -47,6 +47,19 @@ is carried in continuations rather than reset on resume. Work since the latest
 checkpoint can be rolled back; elapsed accounting has that same granularity.
 Token/turn limits alone do not bound wall-clock time.
 
+## Timeout assessment and audit
+
+With both deadlines configured and a [supporting environment](environments.md#score-committed-progress-at-the-wall-clock-deadline), Agent Horizon can grade the last committed snapshot after closing the execution environment. Opt-in training groups can select scored timeouts with finite rewards and policy tokens, including a valid zero reward. Validation continues to use ordinary completions and their submission and success metrics.
+
+`.termination.json` records assessment validity, the committed state reference and audit offset when available, and the reason for any failed assessment. For a scored timeout, `.replay.json` stores the score, retained segments and serving versions. The attempt version range in `.result.json` can include later generations. Training lineage includes the retained state reference and audit offset per scored segment. The complete JSONL audit retains later observations. Run the provenance checker to compare the committed prefix with cached tokens, behavior log-probabilities and serving versions.
+
+```bash
+python scripts/checks/check_rollout_provenance.py \
+  --audit-dir outputs/episodes --out outputs/provenance.json
+```
+
+`.group.json` and `.group.failure.json` record which assessed timeout candidates were selected for publication. A retry of a completed group reuses the saved identities, rewards and serving versions. Groups that select a scored timeout save their session order before publishing rows, so a retry of a partially published group reuses the same queue keys. An interrupted assessment with a saved boundary resumes with an exhausted execution budget.
+
 ## Permanent cancellation
 
 The production group worker selects the first valid completions and marks all

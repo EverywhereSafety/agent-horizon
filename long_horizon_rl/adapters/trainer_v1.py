@@ -136,10 +136,12 @@ class TrajectoryTrainer(
             self._last_batch_lineage_step = self.global_steps
             self._last_batch_lineage = []
             self._last_batch_episode_extras = []
-        self._last_batch_lineage.append(training_lineage(batch.keys, counts, records))
         extras = get_non_tensor_data(data, key="extra_fields", default=[])
         if hasattr(extras, "tolist"):
             extras = extras.tolist()
+        self._last_batch_lineage.append(
+            training_lineage(batch.keys, counts, records, extras)
+        )
         for key, extra in zip(batch.keys, extras):
             if isinstance(extra, dict):
                 self._last_batch_episode_extras.append(

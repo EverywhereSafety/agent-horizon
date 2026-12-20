@@ -1,6 +1,20 @@
 """Offline audit-to-segment checks; never invoked on the training hot path."""
 
+import json
 import math
+
+
+def read_audit_rows(handle, committed_offset=None):
+    if committed_offset is None:
+        yield from (json.loads(line) for line in handle if line.strip())
+        return
+    if type(committed_offset) is not int or committed_offset < 0:
+        raise ValueError("invalid committed audit offset")
+    while handle.tell() < committed_offset:
+        line = handle.readline()
+        if not line.endswith("\n") or handle.tell() > committed_offset:
+            raise ValueError("incomplete committed audit")
+        yield json.loads(line)
 
 
 def check_segments(audit_rows, segments, probability_tolerance=1e-6):
