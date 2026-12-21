@@ -56,12 +56,7 @@ live in `diagnostics/`; backend-specific code lives under
 
 ## Backend compatibility
 
-The core episode and environment contracts are model-independent. The current
-veRL adapter uses `QwenTokenizer` for ChatML tool-response framing and thinking
-prefixes, and publishes text-only inputs. Additional model chat templates and
-multimodal training belong in backend adapters; the Murdoku visual data interface
-is separate from this text-training adapter. Runtime pins identify the supported
-backend revision because the adapters extend veRL V1 internals.
+The episode and environment contracts are model-independent. The veRL adapter publishes text-only inputs and selects the turn format from the Hugging Face model type. The Qwen3.5 path groups tool results inside a user turn. The `qwen4_moe` path uses individual `tool` turns and the native Qwen4 reasoning prompt. Runtime pins identify the backend revision because the adapters extend veRL V1 internals. See [runtime checks](runtime-checks.md#model-qualification) for the text rollout and training status of each configuration.
 
 ## Repository entry points
 

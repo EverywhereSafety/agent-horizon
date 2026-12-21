@@ -33,6 +33,7 @@ from long_horizon_rl.episode import EpisodeDeadlineExceeded, run_episode
 from long_horizon_rl.environments import make_environment
 from long_horizon_rl.continuation import ContinuationStore
 from long_horizon_rl.timeline import record_event, timeline_enabled
+from .qwen4_tokens import Qwen4Tokenizer
 
 logger = logging.getLogger(__name__)
 
@@ -169,9 +170,12 @@ class VerlBackend:
 
 
 class LongHorizonAgentLoop(AgentLoopBase):
-    def __init__(self, *args, episode_config=None, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, *args, episode_config=None, hf_model_type=None, **kwargs):
+        super().__init__(*args, hf_model_type=hf_model_type, **kwargs)
         self.episode_config = Config(**(episode_config or {}))
+        self.tokenizer_class = (
+            Qwen4Tokenizer if hf_model_type == "qwen4_moe" else QwenTokenizer
+        )
 
     async def run(self, sampling_params, **kwargs):
         record = json.loads(kwargs["record_json"])
@@ -180,7 +184,7 @@ class LongHorizonAgentLoop(AgentLoopBase):
             os.environ.get("LONG_HORIZON_AUDIT_DIR", "outputs/episodes")
         )
         ledger.check(uid)
-        tokenizer = QwenTokenizer(
+        tokenizer = self.tokenizer_class(
             self.tokenizer,
             record.get("tool_schemas"),
             enable_thinking=self.episode_config.enable_thinking,
@@ -191,7 +195,18 @@ class LongHorizonAgentLoop(AgentLoopBase):
             os.environ.get("LONG_HORIZON_AUDIT_DIR", "outputs/episodes")
         ) / (uid.replace("/", "_") + ".jsonl")
         store = ContinuationStore(
-            audit_path.with_suffix(".continuation.json"), record, self.episode_config
+            audit_path.with_suffix(".continuation.json"),
+            record,
+            self.episode_config,
+            tokenizer_identity=(
+                {
+                    "protocol": "qwen4",
+                    "model": self.config.actor_rollout_ref.model.path,
+                    "reasoning_effort": tokenizer.effort,
+                }
+                if self.tokenizer_class is Qwen4Tokenizer
+                else None
+            ),
         )
         replay_path = audit_path.with_suffix(".replay.json")
         cached = None
