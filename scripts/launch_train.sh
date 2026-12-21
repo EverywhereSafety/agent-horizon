@@ -19,7 +19,7 @@ export PYTHONUNBUFFERED=1
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export MAX_JOBS="${MAX_JOBS:-4}"
 export LONG_HORIZON_AUDIT_DIR="${LONG_HORIZON_AUDIT_DIR:-$project_root/outputs/episodes}"
-export RAY_TMPDIR="${TMPDIR:-/tmp}/long-horizon-ray-${SLURM_JOB_ID:-local}"
+export RAY_TMPDIR="${RAY_TMPDIR:-${TMPDIR:-/tmp}/long-horizon-ray-${SLURM_JOB_ID:-local}}"
 model_path="${LONG_HORIZON_MODEL_PATH:?Set a model/checkpoint path}"
 model_overrides=()
 if test -n "${LONG_HORIZON_ATTN_IMPLEMENTATION:-}"; then
