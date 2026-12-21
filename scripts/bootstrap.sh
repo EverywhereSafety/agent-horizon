@@ -47,5 +47,7 @@ uv sync --frozen --extra vllm --extra "$backend" --python 3.12 \
 cd "$project_root"
 uv pip install --python "$environment/bin/python" --no-deps -e .
 
-uv venv "$project_root/.sandbox-env" --python "$environment/bin/python" --allow-existing
-uv pip sync --python "$project_root/.sandbox-env/bin/python" "$project_root/requirements/sandbox.txt"
+if [[ "$backend" != megatron ]]; then
+ uv venv "$project_root/.sandbox-env" --python "$environment/bin/python" --allow-existing
+ uv pip sync --python "$project_root/.sandbox-env/bin/python" "$project_root/requirements/sandbox.txt"
+fi

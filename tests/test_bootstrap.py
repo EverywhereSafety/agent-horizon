@@ -38,6 +38,7 @@ def test_megatron_bootstrap_resolves_one_environment_for_sync_and_install(tmp_pa
     result = launch("env with spaces")
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line) for line in result.stdout.splitlines()]
+    assert len(calls) == 2
     expected = tmp_path / "vendor/verl/env with spaces"
     assert {environment for environment, _ in calls} == {str(expected)}
     assert calls[1][1][:4] == [

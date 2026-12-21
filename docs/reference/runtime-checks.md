@@ -56,3 +56,5 @@ run separately in the pinned training runtime.
 Training launchers stay in `scripts/`; qualification commands live in `scripts/checks/`. Optional Megatron environment preparation uses `scripts/backends/bootstrap_megatron.sh`. Activate the installed Agent Horizon runtime before running Python checks. These checks use compute resources supplied by your deployment.
 
 Use an absolute `LONG_HORIZON_MEGATRON_ENV` to choose the Megatron environment path. Relative overrides are resolved from `vendor/verl`. The historical `fetch_megatron_wheels.py` helper targets Torch 2.11.0. The current bootstrap uses the veRL lockfile and Torch 2.14.0.
+
+Megatron bootstrap installs the training environment only. To provision the shared tool environment for tasks that use sandboxed Python packages, run the default bootstrap.
