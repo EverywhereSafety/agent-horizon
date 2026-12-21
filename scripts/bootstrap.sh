@@ -55,7 +55,7 @@ fi
 cd "$project_root"
 uv pip install --python "$environment/bin/python" --no-deps -e .
 
-if [[ "$backend" != megatron ]]; then
+if [[ "$backend" == fsdp ]]; then
  uv venv "$project_root/.sandbox-env" --python "$environment/bin/python" --allow-existing
  uv pip sync --python "$project_root/.sandbox-env/bin/python" "$project_root/requirements/sandbox.txt"
 fi

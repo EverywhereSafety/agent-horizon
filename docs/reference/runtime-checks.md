@@ -23,7 +23,7 @@ Set `LONG_HORIZON_MODEL_PATH` to the selected checkpoint. Its text chat template
 
 ## Qwen4 runtime
 
-On Linux x86-64 with a driver compatible with CUDA 13.2, run `bash scripts/bootstrap.sh qwen4` to create `.venv-qwen4`. Its [lockfile](../../configs/qwen4-runtime/uv.lock) pins Transformers 5.27.1 and a vLLM 0.36 pre-release wheel that registers the released `qwen4_moe` model. Select it for the shared launcher with `LONG_HORIZON_RUNTIME_PROFILE=qwen4`. The run manifest records the selected lock and actual runtime versions.
+On Linux x86-64 with a driver compatible with CUDA 13.2, run `bash scripts/bootstrap.sh qwen4` to create `.venv-qwen4`. Its [lockfile](../../configs/qwen4-runtime/uv.lock) pins Transformers 5.27.1 and a vLLM 0.36 pre-release wheel that registers the released `qwen4_moe` model. Select it for the shared launcher with `LONG_HORIZON_RUNTIME_PROFILE=qwen4`. The run manifest records the selected lock and actual runtime versions. If your tasks use sandboxed Python packages, provision `.sandbox-env` separately with `bash scripts/bootstrap.sh`.
 
 Qwen4 text rollout uses the checkpoint's native tokenizer code for literal tool results and reasoning controls. For a checkpoint you trust, explicitly enable code loading for the model and dataset tokenizer paths.
 
