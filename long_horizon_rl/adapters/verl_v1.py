@@ -224,18 +224,18 @@ class LongHorizonAgentLoop(AgentLoopBase):
                 audit_path.unlink()
             timings = {} if timeline_enabled() else None
             try:
-                env = await make_environment(record).start()
                 result = await run_episode(
                     record,
                     uid,
                     int(kwargs["global_steps"]),
                     backend,
                     tokenizer,
-                    env,
+                    make_environment(record),
                     self.episode_config,
                     audit_path=audit_path,
                     continuation=store,
                     timings=timings,
+                    start_environment=True,
                 )
             finally:
                 if timings is not None:

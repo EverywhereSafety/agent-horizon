@@ -14,6 +14,77 @@ from examples.smoke import FixtureTokenizer
 from long_horizon_rl.training_lineage import training_lineage
 
 
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_group_waits_for_cleanup_when_environment_start_is_cancelled(
+    monkeypatch, tmp_path, close_fails
+):
+    pytest.importorskip("verl")
+    pytest.importorskip("transfer_queue")
+    from long_horizon_rl.adapters import verl_v1
+    from long_horizon_rl.group_selection import CancellationLedger, select_attempts
+
+    monkeypatch.setenv("LONG_HORIZON_AUDIT_DIR", str(tmp_path))
+    monkeypatch.delenv("LONG_HORIZON_RECOVERY_GROUPS", raising=False)
+    monkeypatch.setattr(verl_v1.AgentLoopBase, "__init__", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        verl_v1, "QwenTokenizer", lambda *args, **kwargs: FixtureTokenizer()
+    )
+    loop = verl_v1.LongHorizonAgentLoop()
+    loop.server_manager = SimpleNamespace(_long_horizon_cancel_aware=True)
+    loop.tokenizer = None
+    record = json.dumps({"prompt_uid": "startup", "messages": []})
+    ledger = CancellationLedger(tmp_path)
+
+    async def exercise():
+        starting = asyncio.Event()
+
+        class Environment:
+            resource_open = False
+            close_calls = 0
+
+            async def start(self):
+                self.resource_open = True
+                starting.set()
+                await asyncio.Event().wait()
+
+            async def close(self):
+                self.close_calls += 1
+                await asyncio.sleep(0)
+                if close_fails:
+                    raise OSError("could not release startup resource")
+                self.resource_open = False
+
+        env = Environment()
+        monkeypatch.setattr(verl_v1, "make_environment", lambda _: env)
+
+        async def factory(uid):
+            if uid == "group/0":
+                await asyncio.wait_for(starting.wait(), timeout=5)
+                return "winner"
+            return await loop.run(
+                {}, record_json=record, uid="group", session_id=1, global_steps=0
+            )
+
+        selection = select_attempts(factory, ["group/0", "group/1"], 1, bool, ledger)
+        if close_fails:
+            with pytest.raises(RuntimeError, match="trajectory cancellation failed"):
+                await selection
+        else:
+            assert await selection == ["winner"]
+        assert env.close_calls == 1
+        assert env.resource_open is close_fails
+        receipt = json.loads(ledger.path("group/1").read_text())
+        termination = json.loads((tmp_path / "group_1.termination.json").read_text())
+        if close_fails:
+            assert "cleanup_acknowledgement" not in receipt
+            assert termination["termination"] == "cleanup_failed"
+        else:
+            assert receipt["cleanup_acknowledgement"] == "cancelled_and_cleaned"
+            assert termination["termination"] == "cancelled"
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("final_ack_error", [TimeoutError, asyncio.CancelledError])
 def test_scored_timeouts_through_native_worker(monkeypatch, tmp_path, final_ack_error):
     pytest.importorskip("verl")

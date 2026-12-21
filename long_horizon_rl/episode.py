@@ -566,6 +566,8 @@ async def run_episode(
     continuation=None,
     checkpoint_interval=10,
     timings=None,
+    *,
+    start_environment=False,
 ):
     limit = config.episode_timeout_seconds
     started = time.monotonic()
@@ -629,6 +631,10 @@ async def run_episode(
     try:
         exhausted = None
         try:
+            if start_environment:
+                env = await env.start()
+                # The episode execution budget begins after startup.
+                started = time.monotonic()
             previous = continuation.load() if continuation is not None else None
         except BaseException:
             await close_environment()

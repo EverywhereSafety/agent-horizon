@@ -125,14 +125,14 @@ checks. Core code discovers the entry point without importing task-specific modu
 | `__init__(record)` | Initialize from trusted query state |
 | `start()` | Prepare execution and return the environment; called by serving adapters |
 | `step(action)` | Receive `{"tool": name, "arguments": {...}}`; return an observation object |
-| `close()` | Release resources, including on cancellation/failure |
+| `close()` | Release resources, including after an interrupted or failed `start()` |
 | `snapshot()` / `restore(state)` | Preserve task/tool state when continuation is enabled |
 | `context_update()` | Optional hook when query friction is enabled |
 | `finalize(reason)` | Optional scoring for turn/generation/context-limit exits |
 | `score_timeout(snapshot)` | Optional async static method that grades a committed snapshot after the execution environment has closed |
 
-Episode operations support synchronous or awaitable results. Serving adapters
-await `start()`; implement it as an async method, as `IsolatedEnvironment` does.
+Episode operations support synchronous or awaitable results. Implement `start()` as an async method, as `IsolatedEnvironment` does. If startup is cancelled or fails, the episode closes the partially started environment before it reports the attempt as settled.
+
 A terminal observation contains `done: true` and a finite scalar `reward`.
 A plugin defines its reward directly. Optional `score` diagnostics populate episode terminal metrics. Return only public
 information in nonterminal observations, which become the next model input.
