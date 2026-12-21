@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from long_horizon_rl.contracts import Config, Generation
+from long_horizon_rl.contracts import Config, EpisodeCleanupError, Generation
 from long_horizon_rl.continuation import ContinuationStore
 from long_horizon_rl.diagnostics.provenance_check import check_segments, read_audit_rows
 from long_horizon_rl.episode import run_episode, EpisodeDeadlineExceeded
@@ -14,7 +14,7 @@ from examples.smoke import FixtureTokenizer
 
 
 class DeadlineTests(unittest.IsolatedAsyncioTestCase):
-    async def test_execution_deadline_includes_slow_async_cleanup(self):
+    async def test_deadline_reports_interrupted_cleanup(self):
         class SlowClose(CounterEnvironment):
             async def close(self):
                 try:
@@ -23,7 +23,7 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
                     super().close()
 
         env = SlowClose(1)
-        with self.assertRaises(EpisodeDeadlineExceeded):
+        with self.assertRaisesRegex(EpisodeCleanupError, "close did not complete"):
             await asyncio.wait_for(
                 run_episode(
                     {"prompt_uid": "p", "messages": []},

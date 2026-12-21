@@ -3,6 +3,9 @@ import asyncio
 import tempfile
 import unittest
 from types import SimpleNamespace
+from examples.smoke import CounterEnvironment, FixtureTokenizer
+from long_horizon_rl.contracts import Config, Generation
+from long_horizon_rl.episode import run_episode
 from long_horizon_rl.group_selection import (
     CancellationLedger,
     CancelledTrajectory,
@@ -67,6 +70,68 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
                 await select_attempts(
                     factory, ["good", "bad"], 1, lambda x: True, CancellationLedger(d)
                 )
+
+    async def test_cancel_during_episode_close_cannot_acknowledge_cleanup(self):
+        for limit in (None, 5):
+            with self.subTest(limit=limit), tempfile.TemporaryDirectory() as d:
+                closing = asyncio.Event()
+                ledger = CancellationLedger(d)
+
+                class CloseWaits(CounterEnvironment):
+                    async def close(self):
+                        closing.set()
+                        await asyncio.Event().wait()
+                        super().close()
+
+                class Backend:
+                    async def generate(self, *args):
+                        return Generation([1], [-0.1], '{"tool":"advance"}', 0)
+
+                env = CloseWaits(1)
+
+                async def factory(uid):
+                    if uid == "winner":
+                        await closing.wait()
+                        return uid
+                    return await run_episode(
+                        {"prompt_uid": "p", "messages": []},
+                        uid,
+                        0,
+                        Backend(),
+                        FixtureTokenizer(),
+                        env,
+                        Config(episode_timeout_seconds=limit),
+                    )
+
+                with self.assertRaisesRegex(RuntimeError, "cancellation failed"):
+                    await select_attempts(
+                        factory, ["winner", "loser"], 1, lambda x: x == "winner", ledger
+                    )
+                self.assertFalse(env.closed)
+                self.assertNotIn(
+                    "cleanup_acknowledgement",
+                    json.loads(ledger.path("loser").read_text()),
+                )
+
+    async def test_attempt_with_earlier_close_failure_blocks_publication(self):
+        from long_horizon_rl.contracts import EpisodeCleanupError
+
+        with tempfile.TemporaryDirectory() as d:
+            failed = asyncio.Event()
+            ledger = CancellationLedger(d)
+
+            async def factory(uid):
+                if uid == "winner":
+                    await failed.wait()
+                    return uid
+                failed.set()
+                raise EpisodeCleanupError("environment close failed")
+
+            with self.assertRaisesRegex(RuntimeError, "cancellation failed"):
+                await select_attempts(factory, ["loser", "winner"], 1, bool, ledger)
+            self.assertNotIn(
+                "cleanup_acknowledgement", json.loads(ledger.path("loser").read_text())
+            )
 
     async def test_shortage_settles_tasks_and_no_valid_group(self):
         with tempfile.TemporaryDirectory() as d:

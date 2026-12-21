@@ -6,6 +6,10 @@ from typing import List, Dict, Optional
 MAX_TIMEOUT_REWARD = 2.0**48
 
 
+class EpisodeCleanupError(RuntimeError):
+    """An episode cannot confirm that its environment has closed."""
+
+
 @dataclass
 class Config:
     max_context_tokens: int = 131072

@@ -1,6 +1,7 @@
 import asyncio
 import os
 from pathlib import Path
+from .contracts import EpisodeCleanupError
 from .sandbox_rpc import (
     DEFAULT_MAX_FRAME_BYTES,
     HEADER_BYTES,
@@ -235,22 +236,26 @@ class IsolatedEnvironment:
             await grader.close()
 
     async def close(self):
-        if self.process is not None:
-            process, self.process = self.process, None
-            if process.returncode is None:
-                try:
-                    process.kill()
-                except ProcessLookupError:
-                    pass
+        try:
+            if self.process is not None:
+                process = self.process
+                if process.returncode is None:
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
 
-            async def discard_stdout():
-                while await process.stdout.read(65536):
-                    pass
+                async def discard_stdout():
+                    while await process.stdout.read(65536):
+                        pass
 
-            tasks = [discard_stdout(), process.wait()]
-            if self._stderr_task is not None:
-                tasks.append(self._stderr_task)
-            await asyncio.gather(*tasks)
-            self._stderr_task = None
-        if self.workspace is not None:
-            self.workspace.close(getattr(self, "workspace_export_path", None))
+                tasks = [discard_stdout(), process.wait()]
+                if self._stderr_task is not None:
+                    tasks.append(self._stderr_task)
+                await asyncio.gather(*tasks)
+                self.process = None
+                self._stderr_task = None
+            if self.workspace is not None:
+                self.workspace.close(getattr(self, "workspace_export_path", None))
+        except (Exception, asyncio.CancelledError) as exc:
+            raise EpisodeCleanupError("sandbox close did not complete") from exc

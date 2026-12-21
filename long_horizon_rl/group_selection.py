@@ -6,7 +6,7 @@ import os
 import traceback
 from pathlib import Path
 
-from .contracts import MAX_TIMEOUT_REWARD
+from .contracts import EpisodeCleanupError, MAX_TIMEOUT_REWARD
 
 
 class CancelledTrajectory(RuntimeError):
@@ -135,10 +135,11 @@ async def select_attempts(factory, uids, retain, predicate, ledger, cancel_timeo
         for task in done:
             if not task.cancelled():
                 exc = task.exception()
-                # A previously failed attempt is already settled; cancellation
-                # itself failing is not. Errors seen before selection are kept
-                # distinct from those arising while stopping active work.
-                if exc is not None and task in pending:
+                # An ordinary failed attempt can be settled before selection.
+                # A cleanup failure always blocks publication.
+                if isinstance(exc, EpisodeCleanupError) or (
+                    exc is not None and task in pending
+                ):
                     raise RuntimeError("trajectory cancellation failed") from exc
                 ledger.acknowledge(
                     tasks[task],

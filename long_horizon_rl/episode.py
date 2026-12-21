@@ -9,7 +9,7 @@ from .memory import operate, operate_notes
 from .context_feedback import warning_notice, clear_notice
 from pathlib import Path
 from dataclasses import asdict
-from .contracts import MAX_TIMEOUT_REWARD, Segment, EpisodeResult
+from .contracts import MAX_TIMEOUT_REWARD, EpisodeCleanupError, EpisodeResult, Segment
 from .sandbox import (
     IsolatedEnvironment,
     SandboxInvalidTimeoutScore,
@@ -437,11 +437,17 @@ async def _with_deadline(coro, seconds):
     finally:
         if not done:
             task.cancel()
-            (outcome,) = await asyncio.gather(task, return_exceptions=True)
-            if isinstance(outcome, BaseException) and not isinstance(
-                outcome, asyncio.CancelledError
-            ):
-                raise outcome
+            interrupted = False
+            while not task.done():
+                try:
+                    await asyncio.wait({task})
+                except asyncio.CancelledError:
+                    interrupted = True
+            # A second cancellation must not interrupt the child's cleanup.
+            if not task.cancelled() and (error := task.exception()) is not None:
+                raise error
+            if interrupted:
+                raise asyncio.CancelledError
     raise _WallClockTimeout
 
 
@@ -510,6 +516,8 @@ async def _score_committed_timeout(
         reject("scorer_unavailable", exc)
     except SandboxInvalidTimeoutScore as exc:
         reject(str(exc), exc)
+    except EpisodeCleanupError:
+        raise
     except Exception as exc:
         reject("scoring_error", exc)
     finally:
@@ -569,9 +577,14 @@ async def run_episode(
         nonlocal close_started, closed
         close_started = True
         with measure(timings, "cleanup"):
-            cleanup = env.close()
-            if inspect.isawaitable(cleanup):
-                await cleanup
+            try:
+                cleanup = env.close()
+                if inspect.isawaitable(cleanup):
+                    await cleanup
+            except EpisodeCleanupError:
+                raise
+            except (Exception, asyncio.CancelledError) as exc:
+                raise EpisodeCleanupError("environment close did not complete") from exc
         closed = True
 
     async def execute(previous):
@@ -638,11 +651,6 @@ async def run_episode(
         if exhausted is not None:
             if config.timeout_scoring_seconds is None:
                 raise EpisodeDeadlineExceeded(exhausted)
-            if not closed:
-                raise EpisodeDeadlineExceeded(
-                    exhausted,
-                    {"reward_valid": False, "failure_reason": "cleanup_interrupted"},
-                )
             with measure(timings, "grading"):
                 result = await _score_committed_timeout(
                     record,
@@ -661,6 +669,12 @@ async def run_episode(
     except EpisodeDeadlineExceeded as exc:
         receipt("episode_timeout", exc.timeout_assessment)
         raise
-    except asyncio.CancelledError:
+    except EpisodeCleanupError:
+        receipt("cleanup_failed")
+        raise
+    except asyncio.CancelledError as exc:
+        if not closed:
+            receipt("cleanup_failed")
+            raise EpisodeCleanupError("environment close was not confirmed") from exc
         receipt("cancelled")
         raise
