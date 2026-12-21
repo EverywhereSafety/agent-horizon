@@ -2,6 +2,7 @@ import json
 import tempfile
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 from omegaconf import OmegaConf
 from long_horizon_rl.run_manifest import redact, write_manifest
 
@@ -49,6 +50,16 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(
                 manifest["algorithm"]["trainer_mode"], "external_test_trainer"
             )
+            lock = root / "configs/qwen4-runtime/uv.lock"
+            lock.parent.mkdir()
+            lock.write_text("version = 1\n")
+            with patch.dict("os.environ", LONG_HORIZON_RUNTIME_PROFILE="qwen4"):
+                profile = json.loads(write_manifest(cfg, root).read_text())
+            self.assertEqual(profile["dependency_lock"]["profile"], "qwen4")
+            self.assertEqual(
+                profile["dependency_lock"]["path"], str(lock.relative_to(root))
+            )
+            self.assertEqual(len(profile["dependency_lock"]["sha256"]), 64)
             cfg.trainer.compatibility_profile = "VHD-EXACT-2026-09"
             with self.assertRaises(ValueError):
                 write_manifest(cfg, root)

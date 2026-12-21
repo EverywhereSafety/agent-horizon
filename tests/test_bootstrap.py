@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 
-def test_megatron_bootstrap_resolves_one_environment_for_sync_and_install(tmp_path):
+def test_bootstrap_isolates_the_megatron_and_qwen4_environments(tmp_path):
     source = Path(__file__).resolve().parents[1]
     for directory in ("scripts", "configs", "vendor/verl/.git", "bin", ".venv"):
         (tmp_path / directory).mkdir(parents=True)
@@ -51,8 +51,22 @@ def test_megatron_bootstrap_resolves_one_environment_for_sync_and_install(tmp_pa
     (tmp_path / "vendor/verl/alias").symlink_to(
         tmp_path / ".venv", target_is_directory=True
     )
-    for path in ("../../.venv", "alias", "../../.sandbox-env"):
+    for path in ("../../.venv", "alias", "../../.venv-qwen4", "../../.sandbox-env"):
         result = launch(path)
         assert result.returncode != 0
         assert "requires a separate environment" in result.stderr
         assert not result.stdout
+
+    qwen4 = subprocess.run(
+        ["bash", str(bootstrap), "qwen4"], env=env, capture_output=True, text=True
+    )
+    assert qwen4.returncode == 0, qwen4.stderr
+    calls = [json.loads(line) for line in qwen4.stdout.splitlines()]
+    expected = tmp_path / ".venv-qwen4"
+    assert {environment for environment, _ in calls} == {str(expected)}
+    assert calls[0][1][:4] == [
+        "sync",
+        "--frozen",
+        "--project",
+        str(tmp_path / "configs/qwen4-runtime"),
+    ]
