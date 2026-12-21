@@ -25,7 +25,16 @@ Set `LONG_HORIZON_MODEL_PATH` to the selected checkpoint. Its text chat template
 
 On Linux x86-64 with a driver compatible with CUDA 13.2, run `bash scripts/bootstrap.sh qwen4` to create `.venv-qwen4`. Its [lockfile](../../configs/qwen4-runtime/uv.lock) pins Transformers 5.27.1 and a vLLM 0.36 pre-release wheel that registers the released `qwen4_moe` model. Select it for the shared launcher with `LONG_HORIZON_RUNTIME_PROFILE=qwen4`. The run manifest records the selected lock and actual runtime versions.
 
-Use the native Qwen4 tokenizer for literal tool results and reasoning controls. The launcher sets `USE_HUB_KERNELS=0` for this profile to allow qualification from a cached checkpoint without fetching additional kernels.
+Qwen4 text rollout uses the checkpoint's native tokenizer code for literal tool results and reasoning controls. For a checkpoint you trust, explicitly enable code loading for the model and dataset tokenizer paths.
+
+```bash
+LONG_HORIZON_RUNTIME_PROFILE=qwen4 LONG_HORIZON_MODEL_PATH=/path/to/qwen4 \
+  bash scripts/train_smoke.sh \
+    actor_rollout_ref.model.trust_remote_code=true \
+    data.trust_remote_code=true
+```
+
+Append `--cfg job --resolve` to print the resolved training configuration. The launcher sets `USE_HUB_KERNELS=0` so you can qualify a cached checkpoint without fetching additional kernels. Qwen4 continuation and completed replay use the worker's tokenizer path and an asset fingerprint. Use a new output directory when changing the tokenizer or upgrading from an earlier Qwen4 nightly run that lacks this fingerprint.
 
 The [BF16 35B checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8) completed a short rank-4 LoRA update on `q_proj` and `o_proj` using one H200, with about 105 GiB peak allocated memory. A separate vLLM process on one H200 loaded the exported adapter and changed the token log-probabilities on the same prompt. Qualify optimizer recovery and live actor-to-rollout updates for the intended topology before scaling training.
 

@@ -33,7 +33,7 @@ from long_horizon_rl.episode import EpisodeDeadlineExceeded, run_episode
 from long_horizon_rl.environments import make_environment
 from long_horizon_rl.continuation import ContinuationStore
 from long_horizon_rl.timeline import record_event, timeline_enabled
-from .qwen4_tokens import Qwen4Tokenizer
+from .qwen4_tokens import Qwen4Tokenizer, qwen4_tokenizer_identity
 
 logger = logging.getLogger(__name__)
 
@@ -202,6 +202,7 @@ class LongHorizonAgentLoop(AgentLoopBase):
                 {
                     "protocol": "qwen4",
                     "model": self.config.actor_rollout_ref.model.path,
+                    "resolved_tokenizer": kwargs["_qwen4_tokenizer_identity"],
                     "reasoning_effort": tokenizer.effort,
                 }
                 if self.tokenizer_class is Qwen4Tokenizer
@@ -388,6 +389,14 @@ _Worker = AgentLoopWorkerTQ.__ray_metadata__.modified_class
 
 @ray.remote
 class GroupWorker(_Worker):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.qwen4_tokenizer_identity = (
+            qwen4_tokenizer_identity(self.tokenizer, self.model_config.tokenizer_path)
+            if self.hf_model_type == "qwen4_moe"
+            else None
+        )
+
     def _compute_multi_modal_inputs(self, output, input_ids):
         if not output.multi_modal_data:
             return {}
@@ -447,6 +456,8 @@ class GroupWorker(_Worker):
         self, prompt, sampling_params, trajectory, trace=False
     ):
         prompt = dict(prompt)
+        if self.qwen4_tokenizer_identity is not None:
+            prompt["_qwen4_tokenizer_identity"] = self.qwen4_tokenizer_identity
         uid = prompt["uid"]
         record = json.loads(prompt["record_json"])
         prompt_uid = record["prompt_uid"]

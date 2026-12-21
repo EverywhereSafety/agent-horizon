@@ -1,11 +1,16 @@
 import pytest
 
-from long_horizon_rl.adapters.qwen4_tokens import Qwen4Tokenizer
+from long_horizon_rl.adapters.qwen4_tokens import (
+    Qwen4Tokenizer,
+    qwen4_tokenizer_identity,
+)
 from long_horizon_rl.continuation import ContinuationStore
 from long_horizon_rl.contracts import Config
 
 
 class Tokenizer:
+    chat_template = None
+
     def apply_chat_template(self, messages, **kwargs):
         self.render = (messages, kwargs)
         return [1, 2]
@@ -57,17 +62,42 @@ def test_qwen4_tool_roles_and_thinking_prefix(thinking, effort):
     )
 
 
+def test_qwen4_non_native_tokenizer_error_names_trust_override():
+    with pytest.raises(
+        TypeError, match=r"actor_rollout_ref.model.trust_remote_code=true"
+    ):
+        Qwen4Tokenizer(object())
+
+
 def test_qwen4_recovery_includes_tokenizer_identity(tmp_path):
     record = {"messages": [{"role": "user", "content": "Find it."}]}
-    path = tmp_path / "checkpoint.json"
-    original = ContinuationStore(
-        path, record, Config(), tokenizer_identity={"model": "old", "protocol": "qwen4"}
-    )
-    original.save({"turn": 2})
-    with pytest.raises(ValueError, match="changed across resume"):
-        ContinuationStore(
-            path,
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    blob = tmp_path / "vocabulary-blob"
+    blob.write_bytes(b"original vocabulary")
+    native = Tokenizer()
+    native.vocab_file = snapshot / "tiktoken.model"
+    native.vocab_file.symlink_to(blob)
+    config = snapshot / "tokenizer_config.json"
+    config.write_text("{}")
+
+    def store(tokenizer_path):
+        return ContinuationStore(
+            tmp_path / "checkpoint.json",
             record,
             Config(),
-            tokenizer_identity={"model": "new", "protocol": "qwen4"},
-        ).load()
+            tokenizer_identity=qwen4_tokenizer_identity(native, tokenizer_path),
+        )
+
+    original = store("/models/tokenizer-a")
+    original.save({"turn": 2})
+    assert store("/models/tokenizer-a").load() == {"turn": 2}
+    with pytest.raises(ValueError, match="changed across resume"):
+        store("/models/tokenizer-b").load()
+    config.write_text('{"eos_token":"<|im_end|>"}')
+    with pytest.raises(ValueError, match="changed across resume"):
+        store("/models/tokenizer-a").load()
+    config.write_text("{}")
+    blob.write_bytes(b"replacement vocabulary")
+    with pytest.raises(ValueError, match="changed across resume"):
+        store("/models/tokenizer-a").load()

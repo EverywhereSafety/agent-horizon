@@ -223,6 +223,7 @@ def test_scored_timeouts_through_native_worker(monkeypatch, tmp_path, final_ack_
             def __init__(self):
                 self.config = fake_config
                 self.reward_loop_worker_handles = None
+                self.qwen4_tokenizer_identity = None
 
             async def _run_agent_loop(self, params, trajectory, trace, **kwargs):
                 nonlocal session

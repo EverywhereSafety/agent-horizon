@@ -1,12 +1,51 @@
 """Text-only boundaries for Qwen4 native tool turns."""
 
+import hashlib
+import inspect
 import json
+from pathlib import Path
+
+
+def _require_native_tokenizer(tokenizer):
+    if not callable(getattr(tokenizer, "tokenize_segment", None)):
+        raise TypeError(
+            "Qwen4 text rollout requires the native Qwen4 tokenizer. "
+            "For a trusted checkpoint, set actor_rollout_ref.model.trust_remote_code=true."
+        )
+
+
+def qwen4_tokenizer_identity(tokenizer, tokenizer_path):
+    _require_native_tokenizer(tokenizer)
+    vocab = Path(tokenizer.vocab_file)
+    implementation = Path(inspect.getfile(type(tokenizer)))
+    # Snapshot files may be symlinks into the Hub cache. Look for companion
+    # assets next to the snapshot vocabulary before following those links.
+    assets = {
+        "vocabulary": vocab,
+        "implementation": implementation,
+    }
+    for asset in (
+        vocab.with_name("tokenizer_config.json"),
+        vocab.with_name("special_tokens_map.json"),
+        vocab.with_name("added_tokens.json"),
+        vocab.with_name("chat_template.jinja"),
+        implementation.with_name("encoding_qwen4.py"),
+    ):
+        if asset.is_file():
+            assets[asset.name] = asset
+    return {
+        "path": str(tokenizer_path),
+        "assets": {
+            name: hashlib.sha256(asset.read_bytes()).hexdigest()
+            for name, asset in assets.items()
+        },
+        "chat_template": tokenizer.chat_template,
+    }
 
 
 class Qwen4Tokenizer:
     def __init__(self, tokenizer, tool_schemas=None, enable_thinking=False):
-        if not callable(getattr(tokenizer, "tokenize_segment", None)):
-            raise TypeError("Qwen4 text rollout requires the native Qwen4 tokenizer")
+        _require_native_tokenizer(tokenizer)
         self.tokenizer = tokenizer
         self.effort = "high" if enable_thinking else "off"
         self.tools = (
