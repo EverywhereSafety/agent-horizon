@@ -31,23 +31,28 @@ class TaskRunner(_Runner):
         plugin_async = load_trainer_plugin(config.trainer.v1.trainer_mode)
         validate_async_profile(config, async_mode=plugin_async)
         if config.actor_rollout_ref.rollout.name == "vllm":
-            from long_horizon_rl.adapters.vllm_cancel_v1 import install
+            from long_horizon_rl.adapters import singleton_checkpoint_v1, vllm_cancel_v1
 
-            install()
+            singleton_checkpoint_v1.install()
+            vllm_cancel_v1.install()
         from long_horizon_rl.adapters import trainer_v1
 
         if config.trainer.v1.trainer_mode == "long_horizon_opd":
             from long_horizon_rl.adapters import opd_v1
-        from verl.trainer.ppo.v1.trainer_base import _tq_supports_checkpoint
+        if plugin_async or config.trainer.v1.trainer_mode in (
+            "long_horizon_separate_async",
+            "long_horizon_opd",
+            "separate_async",
+        ):
+            import transfer_queue as tq
 
-        if (
-            plugin_async
-            or config.trainer.v1.trainer_mode
-            in ("long_horizon_separate_async", "long_horizon_opd", "separate_async")
-        ) and not _tq_supports_checkpoint():
-            raise RuntimeError(
-                "Async long-horizon training requires TransferQueue checkpoint support; run scripts/bootstrap.sh for the pinned compatible version"
-            )
+            if not all(
+                callable(getattr(tq, method, None))
+                for method in ("save_checkpoint", "load_checkpoint")
+            ):
+                raise RuntimeError(
+                    "Async long-horizon training requires TransferQueue checkpoint support; run scripts/bootstrap.sh for the pinned runtime"
+                )
         return super().run(config)
 
 

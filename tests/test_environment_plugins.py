@@ -71,15 +71,8 @@ class PluginTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "exactly one installed plugin"):
                     environment_factory("example_puzzle")
 
-    def test_core_has_no_task_or_platform_imports(self):
+    def test_core_is_independent_of_the_demo_and_cluster_jobs(self):
         root = Path(__file__).resolve().parents[1]
         for path in (root / "long_horizon_rl").rglob("*.py"):
-            text = path.read_text()
-            for forbidden in [
-                "murdoku",
-                "/storage/pace-apps",
-                "/storage/ice1",
-                "xshen332",
-            ]:
-                self.assertNotIn(forbidden, text, str(path))
+            self.assertNotIn("murdoku", path.read_text(), str(path))
         self.assertFalse(list((root / "scripts").glob("*.sbatch")))

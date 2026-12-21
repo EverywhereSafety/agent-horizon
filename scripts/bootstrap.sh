@@ -1,23 +1,53 @@
 #!/bin/bash -l
 set -euo pipefail
 project_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-upstream_commit=1a8a0f5ffd9d3f169ae4432b68526233ba028102
+backend=${1:-fsdp}
+case "$backend" in
+ fsdp) environment="$project_root/.venv" ;;
+ megatron) environment="${LONG_HORIZON_MEGATRON_ENV:-$project_root/.venv-megatron}" ;;
+ *) echo 'Usage: scripts/bootstrap.sh [fsdp|megatron]' >&2; exit 2 ;;
+esac
+if [[ "$backend" == megatron ]]; then
+ # The Megatron wrapper has historically resolved relative overrides from veRL.
+ environment=$(python3 - "$project_root" "$environment" <<'PY'
+from pathlib import Path
+import sys
+
+root, environment = map(Path, sys.argv[1:])
+target = (root / "vendor/verl" / environment).resolve()
+reserved = {(root / name).resolve() for name in (".venv", ".sandbox-env")}
+if target in reserved:
+    sys.exit("Megatron requires a separate environment")
+print(target)
+PY
+ )
+fi
+upstream_commit=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["verl_commit"])' "$project_root/configs/runtime.json")
 mkdir -p "$project_root/vendor"
 if ! test -d "$project_root/vendor/verl/.git"; then
- git clone --filter=blob:none --no-checkout https://github.com/volcengine/verl.git "$project_root/vendor/verl"
- git -C "$project_root/vendor/verl" checkout "$upstream_commit"
+ git init -q "$project_root/vendor/verl"
+ git -C "$project_root/vendor/verl" remote add origin https://github.com/verl-project/verl.git
 fi
-if test "$(git -C "$project_root/vendor/verl" rev-parse HEAD)" != "$upstream_commit"; then
- echo 'Unexpected upstream revision; refusing to overwrite checkout' >&2; exit 1
+installed_commit=$(git -C "$project_root/vendor/verl" rev-parse --verify HEAD 2>/dev/null || true)
+if [[ -z "$installed_commit" ]]; then
+ git -C "$project_root/vendor/verl" fetch --depth 1 origin "$upstream_commit"
+ git -C "$project_root/vendor/verl" checkout --detach "$upstream_commit"
+elif [[ "$installed_commit" != "$upstream_commit" ]]; then
+ echo 'Unexpected upstream revision in vendor/verl. Bootstrap this branch in a fresh checkout.' >&2; exit 1
 fi
 export UV_CACHE_DIR="${UV_CACHE_DIR:-$project_root/../uv_cache}"
-export UV_PROJECT_ENVIRONMENT="$project_root/.venv"
+export UV_PROJECT_ENVIRONMENT="$environment"
+install_options=()
+if [[ "$backend" == fsdp && "${LONG_HORIZON_FSDP_SKIP_TE:-0}" == 1 ]]; then
+ install_options+=(--no-install-package transformer-engine)
+fi
 cd "$project_root/vendor/verl"
-uv sync --frozen --extra vllm --extra fsdp --no-install-package flash-attn --python 3.12
+uv sync --frozen --extra vllm --extra "$backend" --python 3.12 \
+ ${install_options[@]+"${install_options[@]}"}
 cd "$project_root"
-uv pip install --python "$project_root/.venv/bin/python" --no-deps -e .
-uv pip install --python "$project_root/.venv/bin/python" --no-deps \
- 'TransferQueue @ git+https://github.com/Ascend/TransferQueue.git@7b31c0b6147413bf4b55d0a49e197c85250d814b'
+uv pip install --python "$environment/bin/python" --no-deps -e .
 
-uv venv "$project_root/.sandbox-env" --python "$project_root/.venv/bin/python"
-uv pip sync --python "$project_root/.sandbox-env/bin/python" "$project_root/requirements/sandbox.txt"
+if [[ "$backend" != megatron ]]; then
+ uv venv "$project_root/.sandbox-env" --python "$environment/bin/python" --allow-existing
+ uv pip sync --python "$project_root/.sandbox-env/bin/python" "$project_root/requirements/sandbox.txt"
+fi

@@ -1,4 +1,7 @@
-"""Download fixed ABI-matched public wheels and verify each release digest."""
+"""Download historical Torch 2.11.0 wheels for the pre-upgrade runtime.
+
+The current bootstrap uses the pinned veRL lockfile and Torch 2.14.0.
+"""
 
 import hashlib, json, os, platform, sys, urllib.request
 from pathlib import Path

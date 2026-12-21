@@ -1,0 +1,58 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+def test_megatron_bootstrap_resolves_one_environment_for_sync_and_install(tmp_path):
+    source = Path(__file__).resolve().parents[1]
+    for directory in ("scripts", "configs", "vendor/verl/.git", "bin", ".venv"):
+        (tmp_path / directory).mkdir(parents=True)
+    bootstrap = tmp_path / "scripts/bootstrap.sh"
+    shutil.copyfile(source / "scripts/bootstrap.sh", bootstrap)
+    pins = source / "configs/runtime.json"
+    shutil.copyfile(pins, tmp_path / "configs/runtime.json")
+    commit = json.loads(pins.read_text())["verl_commit"]
+    git = tmp_path / "bin/git"
+    git.write_text(f"#!/bin/sh\nprintf '%s\\n' '{commit}'\n")
+    git.chmod(0o755)
+    uv = tmp_path / "bin/uv"
+    uv.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        "print(json.dumps([os.environ['UV_PROJECT_ENVIRONMENT'], sys.argv[1:]]))\n"
+    )
+    uv.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
+
+    def launch(environment):
+        return subprocess.run(
+            ["bash", str(bootstrap), "megatron"],
+            env=dict(env, LONG_HORIZON_MEGATRON_ENV=environment),
+            capture_output=True,
+            text=True,
+        )
+
+    result = launch("env with spaces")
+    assert result.returncode == 0, result.stderr
+    calls = [json.loads(line) for line in result.stdout.splitlines()]
+    assert len(calls) == 2
+    expected = tmp_path / "vendor/verl/env with spaces"
+    assert {environment for environment, _ in calls} == {str(expected)}
+    assert calls[1][1][:4] == [
+        "pip",
+        "install",
+        "--python",
+        str(expected / "bin/python"),
+    ]
+
+    (tmp_path / "vendor/verl/alias").symlink_to(
+        tmp_path / ".venv", target_is_directory=True
+    )
+    for path in ("../../.venv", "alias", "../../.sandbox-env"):
+        result = launch(path)
+        assert result.returncode != 0
+        assert "requires a separate environment" in result.stderr
+        assert not result.stdout

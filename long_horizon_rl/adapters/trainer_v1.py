@@ -53,7 +53,7 @@ class TrajectoryTrainer(
                 ModelAwareActorRolloutRefWorker,
             )
 
-            for role in (Role.ActorRollout, Role.ActorRolloutRef):
+            for role in (Role.Actor, Role.ActorRollout, Role.ActorRolloutRef):
                 if role in self.role_worker_mapping:
                     self.role_worker_mapping[role] = ray.remote(
                         ModelAwareActorRolloutRefWorker

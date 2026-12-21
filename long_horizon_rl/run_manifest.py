@@ -117,7 +117,7 @@ def build_manifest(config, root):
                 "compatibility_profile", "VHD-HARDENED"
             ),
             "framework": {
-                "repository": "https://github.com/volcengine/verl",
+                "repository": "https://github.com/verl-project/verl",
                 "pinned_commit": pins["verl_commit"],
                 "actual_commit": git_revision(root / "vendor/verl"),
             },
