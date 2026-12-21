@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 
-def test_megatron_bootstrap_resolves_one_environment_for_sync_and_install(tmp_path):
+def test_bootstrap_isolates_the_megatron_and_qwen4_environments(tmp_path):
     source = Path(__file__).resolve().parents[1]
     for directory in ("scripts", "configs", "vendor/verl/.git", "bin", ".venv"):
         (tmp_path / directory).mkdir(parents=True)
@@ -27,15 +27,15 @@ def test_megatron_bootstrap_resolves_one_environment_for_sync_and_install(tmp_pa
     uv.chmod(0o755)
     env = dict(os.environ, PATH=f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
 
-    def launch(environment):
+    def launch(backend, **settings):
         return subprocess.run(
-            ["bash", str(bootstrap), "megatron"],
-            env=dict(env, LONG_HORIZON_MEGATRON_ENV=environment),
+            ["bash", str(bootstrap), backend],
+            env=dict(env, **settings),
             capture_output=True,
             text=True,
         )
 
-    result = launch("env with spaces")
+    result = launch("megatron", LONG_HORIZON_MEGATRON_ENV="env with spaces")
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line) for line in result.stdout.splitlines()]
     assert len(calls) == 2
@@ -51,8 +51,48 @@ def test_megatron_bootstrap_resolves_one_environment_for_sync_and_install(tmp_pa
     (tmp_path / "vendor/verl/alias").symlink_to(
         tmp_path / ".venv", target_is_directory=True
     )
-    for path in ("../../.venv", "alias", "../../.sandbox-env"):
-        result = launch(path)
+    for path in ("../../.venv", "alias", "../../.venv-qwen4", "../../.sandbox-env"):
+        result = launch("megatron", LONG_HORIZON_MEGATRON_ENV=path)
         assert result.returncode != 0
         assert "requires a separate environment" in result.stderr
         assert not result.stdout
+
+    qwen4 = launch("qwen4")
+    assert qwen4.returncode == 0, qwen4.stderr
+    calls = [json.loads(line) for line in qwen4.stdout.splitlines()]
+    assert len(calls) == 2
+    expected = tmp_path / ".venv-qwen4"
+    assert {environment for environment, _ in calls} == {str(expected)}
+    assert calls[0][1][:4] == [
+        "sync",
+        "--frozen",
+        "--project",
+        str(tmp_path / "configs/qwen4-runtime"),
+    ]
+    assert calls[1][1][:4] == [
+        "pip",
+        "install",
+        "--python",
+        str(expected / "bin/python"),
+    ]
+
+    fsdp = launch("fsdp")
+    assert fsdp.returncode == 0, fsdp.stderr
+    calls = [json.loads(line) for line in fsdp.stdout.splitlines()]
+    sandbox = tmp_path / ".sandbox-env"
+    assert [args for _, args in calls[2:]] == [
+        [
+            "venv",
+            str(sandbox),
+            "--python",
+            str(tmp_path / ".venv/bin/python"),
+            "--allow-existing",
+        ],
+        [
+            "pip",
+            "sync",
+            "--python",
+            str(sandbox / "bin/python"),
+            str(tmp_path / "requirements/sandbox.txt"),
+        ],
+    ]

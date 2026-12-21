@@ -215,7 +215,6 @@ def test_scored_timeouts_through_native_worker(monkeypatch, tmp_path, final_ack_
         monkeypatch.setattr(tq, "async_kv_batch_put", batch_put)
         monkeypatch.setattr(tq, "kv_list", list_status)
         monkeypatch.setattr(verl_v1.LongHorizonAgentLoop, "__init__", lambda self: None)
-        monkeypatch.setattr(verl_v1, "QwenTokenizer", Tokenizer)
 
         session = 0
         monkeypatch.setattr(verl_v1, "make_environment", lambda _: Counter(session))
@@ -224,6 +223,7 @@ def test_scored_timeouts_through_native_worker(monkeypatch, tmp_path, final_ack_
             def __init__(self):
                 self.config = fake_config
                 self.reward_loop_worker_handles = None
+                self.qwen4_tokenizer_identity = None
 
             async def _run_agent_loop(self, params, trajectory, trace, **kwargs):
                 nonlocal session
@@ -231,6 +231,7 @@ def test_scored_timeouts_through_native_worker(monkeypatch, tmp_path, final_ack_
                 agent = verl_v1.LongHorizonAgentLoop()
                 agent.episode_config = verl_v1.Config(**settings)
                 agent.server_manager = NativeClient()
+                agent.tokenizer_class = Tokenizer
                 agent.tokenizer = None
                 output = await agent.run(params, **kwargs)
                 return await self._agent_loop_postprocess(

@@ -75,6 +75,12 @@ def build_manifest(config, root):
     resolved = OmegaConf.to_container(config, resolve=True)
     root = Path(root)
     pins = json.loads((root / "configs/runtime.json").read_text())
+    runtime_profile = os.getenv("LONG_HORIZON_RUNTIME_PROFILE", "default")
+    lock_path = (
+        "configs/qwen4-runtime/uv.lock"
+        if runtime_profile == "qwen4"
+        else "configs/runtime.json"
+    )
     # git archive snapshots intentionally have no .git; use recorded revision.
     frozen = root.parent / "project-revision.txt"
     revision = git_revision(root)
@@ -132,8 +138,9 @@ def build_manifest(config, root):
                 ),
             },
             "dependency_lock": {
-                "path": "configs/runtime.json",
-                "sha256": sha256_file(root / "configs/runtime.json"),
+                "profile": runtime_profile,
+                "path": lock_path,
+                "sha256": sha256_file(root / lock_path),
                 "actual_versions": dependencies,
             },
             "container_image_digest": os.getenv("LONG_HORIZON_CONTAINER_DIGEST"),

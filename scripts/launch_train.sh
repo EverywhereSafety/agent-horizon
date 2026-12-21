@@ -8,7 +8,15 @@ cuda_module="${LONG_HORIZON_CUDA_MODULE-}"
 if test -n "$cuda_module" && type module >/dev/null 2>&1; then
     module load "$cuda_module"
 fi
-python_executable="${LONG_HORIZON_PYTHON:-$project_root/.venv/bin/python}"
+case "${LONG_HORIZON_RUNTIME_PROFILE:-default}" in
+ default) environment="$project_root/.venv" ;;
+ qwen4)
+    environment="$project_root/.venv-qwen4"
+    export USE_HUB_KERNELS="${USE_HUB_KERNELS:-0}"
+    ;;
+ *) echo 'Unknown LONG_HORIZON_RUNTIME_PROFILE. Expected default or qwen4.' >&2; exit 2 ;;
+esac
+python_executable="${LONG_HORIZON_PYTHON:-$environment/bin/python}"
 test -x "$python_executable"
 export PATH="$(dirname "$python_executable"):$PATH"
 export HF_HOME="${HF_HOME:-$project_root/../huggingface_cache}"

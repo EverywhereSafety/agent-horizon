@@ -7,7 +7,7 @@ from pathlib import Path
 
 
 class ContinuationStore:
-    def __init__(self, path, record, config):
+    def __init__(self, path, record, config, *, tokenizer_identity=None):
         self.path = Path(path)
         from dataclasses import asdict
 
@@ -45,6 +45,8 @@ class ContinuationStore:
             ):
                 settings.pop(key, None)
         payload = {"record": record, "config": settings}
+        if tokenizer_identity is not None:
+            payload["tokenizer"] = tokenizer_identity
         self.fingerprint = hashlib.sha256(
             json.dumps(payload, sort_keys=True).encode()
         ).hexdigest()

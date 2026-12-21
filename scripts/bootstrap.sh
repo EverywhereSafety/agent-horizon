@@ -5,7 +5,8 @@ backend=${1:-fsdp}
 case "$backend" in
  fsdp) environment="$project_root/.venv" ;;
  megatron) environment="${LONG_HORIZON_MEGATRON_ENV:-$project_root/.venv-megatron}" ;;
- *) echo 'Usage: scripts/bootstrap.sh [fsdp|megatron]' >&2; exit 2 ;;
+ qwen4) environment="$project_root/.venv-qwen4" ;;
+ *) echo 'Usage: scripts/bootstrap.sh [fsdp|megatron|qwen4]' >&2; exit 2 ;;
 esac
 if [[ "$backend" == megatron ]]; then
  # The Megatron wrapper has historically resolved relative overrides from veRL.
@@ -15,7 +16,10 @@ import sys
 
 root, environment = map(Path, sys.argv[1:])
 target = (root / "vendor/verl" / environment).resolve()
-reserved = {(root / name).resolve() for name in (".venv", ".sandbox-env")}
+reserved = {
+    (root / name).resolve()
+    for name in (".venv", ".venv-qwen4", ".sandbox-env")
+}
 if target in reserved:
     sys.exit("Megatron requires a separate environment")
 print(target)
@@ -41,13 +45,17 @@ install_options=()
 if [[ "$backend" == fsdp && "${LONG_HORIZON_FSDP_SKIP_TE:-0}" == 1 ]]; then
  install_options+=(--no-install-package transformer-engine)
 fi
-cd "$project_root/vendor/verl"
-uv sync --frozen --extra vllm --extra "$backend" --python 3.12 \
- ${install_options[@]+"${install_options[@]}"}
+if [[ "$backend" == qwen4 ]]; then
+ uv sync --frozen --project "$project_root/configs/qwen4-runtime" --python 3.12
+else
+ cd "$project_root/vendor/verl"
+ uv sync --frozen --extra vllm --extra "$backend" --python 3.12 \
+  ${install_options[@]+"${install_options[@]}"}
+fi
 cd "$project_root"
 uv pip install --python "$environment/bin/python" --no-deps -e .
 
-if [[ "$backend" != megatron ]]; then
+if [[ "$backend" == fsdp ]]; then
  uv venv "$project_root/.sandbox-env" --python "$environment/bin/python" --allow-existing
  uv pip sync --python "$project_root/.sandbox-env/bin/python" "$project_root/requirements/sandbox.txt"
 fi

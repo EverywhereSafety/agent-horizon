@@ -1,0 +1,35 @@
+[project]
+name = "agent-horizon-qwen4-runtime"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "accelerate==1.16.0",
+    "cupy-cuda13x==14.0.1",
+    "peft==0.22.0",
+    "ray[default]==2.55.1",
+    "torch==2.14.0+cu132",
+    "torchaudio==2.11.1+cu132",
+    "torchvision==0.29.2+cu132",
+    "transformers==5.27.1",
+    "transferqueue==0.1.12",
+    "verl[verl-core]",
+    "vllm @ https://wheels.vllm.ai/08628f8631864b88562e5df6816f07884c05691a/vllm-0.36.0rc1.dev362%2Bg08628f863-cp311-abi3-manylinux_2_28_x86_64.whl",
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+# The released Qwen4 architecture needs a newer Transformers version than
+# the default veRL installation. This profile uses a separate CUDA 13.2 stack.
+override-dependencies = ["transformers==5.27.1"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu132" }
+torchaudio = { index = "pytorch-cu132" }
+torchvision = { index = "pytorch-cu132" }
+verl = { path = "../../vendor/verl", editable = true }
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
