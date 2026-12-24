@@ -15,6 +15,31 @@ from long_horizon_rl.group_selection import (
 
 
 class SelectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_recovered_tombstones_do_not_cancel_available_candidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = CancellationLedger(directory)
+            ledger.mark("old", "prior attempt")
+            before = ledger.path("old").read_bytes()
+            started = []
+
+            async def factory(uid):
+                started.append(uid)
+                return uid
+
+            candidates = ["old", "available"]
+            with self.assertRaisesRegex(
+                RuntimeError, "insufficient valid trajectories"
+            ):
+                await select_attempts(factory, candidates, 2, bool, ledger)
+            self.assertEqual(started, [])
+            self.assertEqual(
+                await select_attempts(factory, candidates, 1, bool, ledger),
+                ["available"],
+            )
+            self.assertEqual(started, ["available"])
+            self.assertEqual(ledger.path("old").read_bytes(), before)
+            ledger.check("available")
+
     async def test_exact_group_cancels_losers_and_persists_tombstones(self):
         with tempfile.TemporaryDirectory() as d:
             ledger = CancellationLedger(d)

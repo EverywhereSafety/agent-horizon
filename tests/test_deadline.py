@@ -1,6 +1,7 @@
 import asyncio
 import json
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -14,6 +15,25 @@ from examples.smoke import FixtureTokenizer
 
 
 class DeadlineTests(unittest.IsolatedAsyncioTestCase):
+    async def test_blocking_terminal_result_is_rejected_after_deadline(self):
+        class Blocks(CounterEnvironment):
+            def step(self, action):
+                time.sleep(0.06)
+                return super().step(action)
+
+        env = Blocks(1)
+        with self.assertRaisesRegex(EpisodeDeadlineExceeded, "deadline exceeded"):
+            await run_episode(
+                {"prompt_uid": "p", "messages": []},
+                "p/0",
+                0,
+                AdvanceBackend(),
+                FixtureTokenizer(),
+                env,
+                Config(episode_timeout_seconds=0.02),
+            )
+        self.assertTrue(env.closed)
+
     async def test_deadline_reports_interrupted_cleanup(self):
         class SlowClose(CounterEnvironment):
             async def close(self):
@@ -143,11 +163,12 @@ class ScoredDeadlineTests(unittest.IsolatedAsyncioTestCase):
         return json.loads(self.audit.with_suffix(".termination.json").read_text())
 
     def exhausted(self, segments=()):
+        self.audit.write_text('{"turn": 0}\n{"turn": 1}\n')
         self.store.save(
             {
                 "elapsed_seconds": 1,
                 "environment": {"value": 0, "target": 8},
-                "audit_offset": 0,
+                "audit_offset": self.audit.stat().st_size,
                 "segments": list(segments),
                 "next_turn": 2,
                 "turns": 2,
@@ -253,6 +274,7 @@ class ScoredDeadlineTests(unittest.IsolatedAsyncioTestCase):
             (1e30, "reward_out_of_range"),
             (None, "invalid_reward"),
             ("hang", "scoring_timeout"),
+            ("blocks", "scoring_timeout"),
         ]
         for response, failure in cases:
 
@@ -263,6 +285,9 @@ class ScoredDeadlineTests(unittest.IsolatedAsyncioTestCase):
                         raise response
                     if response == "hang":
                         await asyncio.Event().wait()
+                    if response == "blocks":
+                        time.sleep(0.06)
+                        return 0.75
                     return response
 
             with self.subTest(failure=failure):

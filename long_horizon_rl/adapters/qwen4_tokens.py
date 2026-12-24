@@ -4,6 +4,7 @@ import hashlib
 import inspect
 import json
 from pathlib import Path
+from long_horizon_rl.parser import template_tools
 
 
 def _require_native_tokenizer(tokenizer):
@@ -48,11 +49,7 @@ class Qwen4Tokenizer:
         _require_native_tokenizer(tokenizer)
         self.tokenizer = tokenizer
         self.effort = "high" if enable_thinking else "off"
-        self.tools = (
-            [{"type": "function", "function": schema} for schema in tool_schemas]
-            if tool_schemas
-            else None
-        )
+        self.tools = template_tools(tool_schemas)
         self.assistant_prefix = self._control("<|im_start|>assistant\n")
         self.assistant_prefix += self._control("<think>")
         if not enable_thinking:

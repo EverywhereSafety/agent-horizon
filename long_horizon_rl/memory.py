@@ -3,31 +3,37 @@
 import re
 
 
-def operate(memory, args, *, encoder=None):
-    operation = args["operate"]
+def operate(memory, args, *, encoder=None, legacy=False):
+    operation = args["operate"] if legacy else args.get("operate")
+    if not isinstance(operation, str):
+        raise ValueError("memory operation must be a string")
     tier, _, verb = operation.partition("_memory_")
     if tier not in ("global", "core", "archival"):
         raise ValueError("unknown memory tier")
-    store = memory.setdefault(tier, {})
-    key = (
-        args.get("key")
-        if tier == "core"
-        else str(args.get("id", max([int(k) for k in store] + [-1]) + 1))
-    )
+    store = memory.setdefault(tier, {}) if legacy else memory.get(tier, {})
+    if not isinstance(store, dict):
+        raise ValueError(f"{tier} memory key is already used by a plain memory value")
+    key = args.get("key") if tier == "core" else args.get("id")
+    if tier != "core" and "id" in args:
+        key = str(key)
     if verb in ("add", "update"):
         value = args.get("value")
         if not isinstance(value, str):
             raise ValueError("memory value must be a string")
         if key is None:
-            raise ValueError("memory key required")
+            if tier == "core":
+                raise ValueError("memory key required")
+            key = max([int(k) for k in store] + [-1]) + 1
         key = str(key)
         if verb == "update" and key not in store:
             raise ValueError("memory key missing")
-        store[key] = value
+        memory.setdefault(tier, {})[key] = value
         return {"stored": key, "tier": tier, "done": False}
     if verb == "remove":
+        if key is None and tier != "core":
+            key = str(max([int(k) for k in store] + [-1]) + 1)
         store.pop(str(key), None)
-        return {"removed": key, "done": False}
+        return {"removed": str(key) if tier != "core" else key, "done": False}
     if verb == "remove_all":
         store.clear()
         return {"cleared": tier, "done": False}
@@ -36,14 +42,17 @@ def operate(memory, args, *, encoder=None):
     if verb == "retrieve":
         if tier == "core":
             return {"value": store.get(str(key)), "done": False}
-        if encoder is not None:
+        query = args.get("query", "")
+        if not isinstance(query, str):
+            raise ValueError("memory query must be a string")
+        k = args.get("top_k", 5)
+        if type(k) is not int or k < 0:
+            raise ValueError("invalid top_k")
+        if encoder is not None and (tier == "archival" or legacy):
             from .vector_memory import vector_matches
 
-            k = args.get("top_k", 5)
-            if type(k) is not int or k < 0:
-                raise ValueError("invalid top_k")
-            return vector_matches(memory, args.get("query", ""), k, encoder)
-        words = set(re.findall(r"\w+", args.get("query", "").lower()))
+            return vector_matches(memory, query, k, encoder)
+        words = set(re.findall(r"\w+", query.lower()))
         ranked = sorted(
             store.items(),
             key=lambda pair: (
@@ -51,9 +60,6 @@ def operate(memory, args, *, encoder=None):
                 pair[0],
             ),
         )
-        k = args.get("top_k", 5)
-        if type(k) is not int or k < 0:
-            raise ValueError("invalid top_k")
         return {"matches": dict(ranked[:k]), "done": False}
     raise ValueError("unknown memory operation")
 
@@ -69,6 +75,8 @@ def operate_notes(memory, args):
     if action == "write" and not isinstance(args.get("content"), str):
         raise ValueError("memory content must be a string")
     store = memory.setdefault("notes", {})
+    if not isinstance(store, dict):
+        raise ValueError("notes memory key is already used by a plain memory value")
     if action == "list":
         return {"titles": sorted(store), "done": False}
     if action == "write":

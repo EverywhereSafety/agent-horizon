@@ -30,6 +30,11 @@ class TaskRunner(_Runner):
 
         plugin_async = load_trainer_plugin(config.trainer.v1.trainer_mode)
         validate_async_profile(config, async_mode=plugin_async)
+        from long_horizon_rl.adapters import verl_compat_v1
+
+        verl_compat_v1.install(
+            streaming=bool(config.trainer.get("streaming_groups_per_chunk", 0))
+        )
         if config.actor_rollout_ref.rollout.name == "vllm":
             from long_horizon_rl.adapters import singleton_checkpoint_v1, vllm_cancel_v1
 

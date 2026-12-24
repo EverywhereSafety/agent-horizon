@@ -28,25 +28,63 @@ from verl.trainer.ppo.v1.agent_loop_tq import (
     apply_greedy_sampling_params,
 )
 from verl.utils.tokenizer.continuous_token import QwenContinuousTokenBuilder
-from long_horizon_rl.contracts import Config, Generation, EpisodeResult, Segment
+from long_horizon_rl.contracts import (
+    Config,
+    Generation,
+    EpisodeResult,
+    Segment,
+    normalize_prompt_uid,
+)
 from long_horizon_rl.episode import EpisodeDeadlineExceeded, run_episode
+from long_horizon_rl.parser import template_tools
 from long_horizon_rl.environments import make_environment
 from long_horizon_rl.continuation import ContinuationStore
 from long_horizon_rl.timeline import record_event, timeline_enabled
+from .publication_v1 import (
+    _GroupPublishStatusUncertain,
+    audit_root,
+    clear_uncertain_publication,
+    record_uncertain_publication,
+)
 from .qwen4_tokens import Qwen4Tokenizer, qwen4_tokenizer_identity
 
 logger = logging.getLogger(__name__)
 
 
-class _GroupPublishStatusUncertain(RuntimeError):
-    pass
+def _group_path(uid):
+    return audit_root() / (str(uid).replace("/", "_") + ".group.json")
+
+
+async def _prompt_status(partition, uid):
+    partitions = await asyncio.to_thread(tq.kv_list, partition)
+    return (partitions or {}).get(partition, {}).get(uid, {}).get("status")
+
+
+async def _write_prompt_status(partition, prompt, status):
+    uid = prompt["uid"]
+    try:
+        await tq.async_kv_put(key=uid, partition_id=partition, tag={"status": status})
+    except (Exception, asyncio.CancelledError) as exc:
+        record_uncertain_publication(
+            partition,
+            uid,
+            prompt.get("global_steps"),
+            include_pending=status == "running",
+        )
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        raise _GroupPublishStatusUncertain(
+            f"Cannot confirm {status} status for group {uid}"
+        ) from exc
 
 
 def recovery_uid(record, fallback):
     path = os.environ.get("LONG_HORIZON_RECOVERY_GROUPS")
     if not path:
         return fallback
-    return json.loads(Path(path).read_text()).get(record["prompt_uid"], fallback)
+    return json.loads(Path(path).read_text()).get(
+        normalize_prompt_uid(record["prompt_uid"]), fallback
+    )
 
 
 class LongHorizonOutput(AgentLoopOutput):
@@ -68,11 +106,7 @@ class QwenTokenizer:
             "<think>\n" if enable_thinking else ""
         )
         template_kwargs = {"enable_thinking": enable_thinking}
-        self.tools = (
-            [{"type": "function", "function": schema} for schema in tool_schemas]
-            if tool_schemas
-            else None
-        )
+        self.tools = template_tools(tool_schemas)
         self.builder = QwenContinuousTokenBuilder(
             tokenizer, chat_template_kwargs=template_kwargs
         )
@@ -284,7 +318,9 @@ class LongHorizonAgentLoop(AgentLoopBase):
         summary_tmp.write_text(
             json.dumps(
                 {
-                    "prompt_uid": record["prompt_uid"],
+                    "prompt_uid": normalize_prompt_uid(record["prompt_uid"]),
+                    "dispatch_version": int(kwargs["global_steps"]),
+                    "initial_dispatch_version": result.initial_dispatch_version,
                     "trajectory_uid": uid,
                     "termination": result.termination,
                     "reward": result.reward,
@@ -425,15 +461,35 @@ class GroupWorker(_Worker):
     async def _run_prompt(self, prompt, sampling_params, trajectory, trace=False):
         uid = prompt["uid"]
         partition = "val" if trajectory["validate"] else "train"
+        if _group_path(uid).exists():
+            # A retried call must not reopen the same published/consumed key.
+            # Native checkpoint recovery explicitly registers pending prompts.
+            try:
+                status = await _prompt_status(partition, uid)
+            except (Exception, asyncio.CancelledError) as exc:
+                record_uncertain_publication(
+                    partition, uid, prompt.get("global_steps"), include_pending=True
+                )
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise _GroupPublishStatusUncertain(
+                    f"Cannot confirm published group {uid} before retrying"
+                ) from exc
+            if status == "finished":
+                return
+            if status != "pending":
+                record_uncertain_publication(partition, uid, prompt.get("global_steps"))
+                raise _GroupPublishStatusUncertain(
+                    f"Cannot reopen published group {uid} with queue status {status!r}"
+                )
+            clear_uncertain_publication(partition, uid)
         record_event(
             "group_started",
             group_uid=uid,
             partition=partition,
             dispatch_version=prompt.get("global_steps"),
         )
-        await tq.async_kv_put(
-            key=uid, partition_id=partition, tag={"status": "running"}
-        )
+        await _write_prompt_status(partition, prompt, "running")
         try:
             return await self._run_prompt_selected(
                 prompt, sampling_params, trajectory, trace
@@ -448,9 +504,7 @@ class GroupWorker(_Worker):
                 reason=type(exc).__name__,
             )
             logger.exception("Prompt preparation failed for %s", uid)
-            await tq.async_kv_put(
-                key=uid, partition_id=partition, tag={"status": "failure"}
-            )
+            await _write_prompt_status(partition, prompt, "failure")
 
     async def _run_prompt_selected(
         self, prompt, sampling_params, trajectory, trace=False
@@ -460,7 +514,7 @@ class GroupWorker(_Worker):
             prompt["_qwen4_tokenizer_identity"] = self.qwen4_tokenizer_identity
         uid = prompt["uid"]
         record = json.loads(prompt["record_json"])
-        prompt_uid = record["prompt_uid"]
+        prompt_uid = normalize_prompt_uid(record["prompt_uid"])
         validate = trajectory["validate"]
         partition = "val" if validate else "train"
         retain = prompt.pop(
@@ -509,7 +563,7 @@ class GroupWorker(_Worker):
             if (
                 group["retained"] != retain
                 or group["attempts"] != attempts
-                or group["prompt_uid"] != prompt_uid
+                or normalize_prompt_uid(group["prompt_uid"]) != prompt_uid
             ):
                 raise ValueError("completed group contract changed")
             replay_order = group["selected_trajectories"]
@@ -527,9 +581,7 @@ class GroupWorker(_Worker):
                     raise ValueError("selected completed trajectory cache missing")
         ledger = CancellationLedger(previous_group.parent)
         candidate_uids = [f"{original_uid}/{i}" for i in sessions]
-        group_path = previous_group.parent / (
-            str(uid).replace("/", "_") + ".group.json"
-        )
+        group_path = _group_path(uid)
 
         async def factory(candidate_uid):
             session = int(candidate_uid.rsplit("/", 1)[1])
@@ -616,10 +668,11 @@ class GroupWorker(_Worker):
             selected_uids = [o[-1].extra_fields["trajectory_uid"] for o in selected]
             group_path.parent.mkdir(parents=True, exist_ok=True)
             group_tmp = group_path.with_suffix(".tmp")
-            group_tmp.write_text(
-                json.dumps(
+            with group_tmp.open("w") as handle:
+                json.dump(
                     {
                         "uid": uid,
+                        "dispatch_version": prompt.get("global_steps"),
                         "prompt_uid": prompt_uid,
                         "trajectory_group_uid": original_uid,
                         "reused_group": replay_order is not None,
@@ -647,12 +700,13 @@ class GroupWorker(_Worker):
                             else {}
                         ),
                     },
+                    handle,
                     ensure_ascii=False,
+                    allow_nan=False,
                 )
-            )
-            if any(
-                trajectory_uid in timeout_candidates for trajectory_uid in selected_uids
-            ):
+                handle.flush()
+                os.fsync(handle.fileno())
+            if not validate:
                 # Reusing these session indexes also overwrites any rows from
                 # an interrupted publication under their original native keys.
                 pending = group_path.with_suffix(".pending.json")
@@ -661,6 +715,13 @@ class GroupWorker(_Worker):
                 replayable_publication = True
             for session, outputs in enumerate(selected):
                 ledger.check(outputs[-1].extra_fields["trajectory_uid"])
+                if validate:
+                    for output in outputs:
+                        info = output.extra_fields.get("reward_extra_info", {})
+                        # Native validation already collects rm_scores as reward.
+                        output.extra_fields["reward_extra_info"] = {
+                            key: value for key, value in info.items() if key != "reward"
+                        }
                 await super()._agent_loop_postprocess(
                     outputs, validate, session_id=session, **prompt
                 )
@@ -681,43 +742,45 @@ class GroupWorker(_Worker):
             )
         except (Exception, asyncio.CancelledError) as exc:
             cancelled = isinstance(exc, asyncio.CancelledError)
-            if replayable_publication and finish_requested:
-                # A failed acknowledgement can follow a successful status write.
-                # The learner may already have claimed and removed that prompt.
+            if finish_requested:
+                # A missing acknowledgement can follow a successful write or a
+                # learner claim. Even "running" may race a delayed commit.
+                status = None
+                status_error = None
                 for attempt in range(3):
                     try:
-                        partitions = await asyncio.to_thread(tq.kv_list, partition)
-                    except Exception as status_error:
-                        if attempt == 2:
-                            logger.exception(
-                                "Could not confirm final queue status for %s", uid
-                            )
-                            if cancelled:
-                                raise exc
-                            raise _GroupPublishStatusUncertain(
-                                f"Unconfirmed publication of {uid}; inspect the queue "
-                                "and resume from a full checkpoint if needed"
-                            ) from status_error
-                        await asyncio.sleep(0.1)
+                        status = await _prompt_status(partition, uid)
+                    except Exception as error:
+                        status_error = error
                     else:
-                        break
-                status = partitions.get(partition, {}).get(uid, {}).get("status")
-                if status != "running":
-                    record_event(
-                        "group_publish_ack_uncertain",
-                        group_uid=uid,
-                        partition=partition,
-                        reason=type(exc).__name__,
-                        queue_status=status,
+                        status_error = None
+                        if status == "finished":
+                            break
+                    if attempt < 2:
+                        await asyncio.sleep(0.1)
+                if status != "finished":
+                    record_uncertain_publication(
+                        partition, uid, prompt.get("global_steps")
                     )
-                    logger.warning(
-                        "Final acknowledgement for %s was lost; queue status is %s",
-                        uid,
-                        status,
-                    )
-                    if cancelled:
-                        raise
+                record_event(
+                    "group_publish_ack_uncertain",
+                    group_uid=uid,
+                    partition=partition,
+                    reason=type(exc).__name__,
+                    queue_status=status,
+                )
+                logger.warning(
+                    "Final acknowledgement for %s was lost; queue status is %s",
+                    uid,
+                    status,
+                )
+                if cancelled:
+                    raise
+                if status == "finished":
                     return
+                raise _GroupPublishStatusUncertain(
+                    f"Unconfirmed publication of {uid}; retained {group_path}"
+                ) from (status_error or exc)
             record_event(
                 "group_failed",
                 group_uid=uid,
@@ -750,9 +813,7 @@ class GroupWorker(_Worker):
                     failure_tmp.replace(failure_path)
             finally:
                 logger.exception("Prompt group failed for %s", uid)
-                await tq.async_kv_put(
-                    key=uid, partition_id=partition, tag={"status": "failure"}
-                )
+                await _write_prompt_status(partition, prompt, "failure")
             if cancelled:
                 raise
 

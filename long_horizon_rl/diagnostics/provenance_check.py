@@ -2,19 +2,35 @@
 
 import json
 import math
+from io import TextIOWrapper
+
+FINALIZATION_RECORD = "episode_finalization"
 
 
 def read_audit_rows(handle, committed_offset=None):
     if committed_offset is None:
-        yield from (json.loads(line) for line in handle if line.strip())
+        for line in handle:
+            if line.strip():
+                row = json.loads(line)
+                if row.get("type") != FINALIZATION_RECORD:
+                    yield row
         return
     if type(committed_offset) is not int or committed_offset < 0:
         raise ValueError("invalid committed audit offset")
+    if isinstance(handle, TextIOWrapper):
+        # The uncommitted tail may contain incomplete or corrupt UTF-8. Read
+        # only committed bytes before asking the JSON decoder to decode them.
+        handle.seek(handle.tell())
+        handle = handle.buffer
     while handle.tell() < committed_offset:
-        line = handle.readline()
-        if not line.endswith("\n") or handle.tell() > committed_offset:
+        line = handle.readline(committed_offset - handle.tell())
+        newline = b"\n" if isinstance(line, bytes) else "\n"
+        if not line.endswith(newline):
             raise ValueError("incomplete committed audit")
-        yield json.loads(line)
+        row = json.loads(line)
+        if row.get("type") == FINALIZATION_RECORD:
+            raise ValueError("finalization precedes committed audit offset")
+        yield row
 
 
 def check_segments(audit_rows, segments, probability_tolerance=1e-6):

@@ -1,6 +1,7 @@
 """Identify the actual logical queries in a prepared actor batch."""
 
 import json
+from .contracts import normalize_prompt_uid
 
 
 def training_lineage(keys, counts, records, extras=()):
@@ -13,9 +14,7 @@ def training_lineage(keys, counts, records, extras=()):
     for key, count, record in zip(keys, counts, records):
         if not count:
             continue
-        uid = json.loads(record)["prompt_uid"]
-        if not isinstance(uid, str) or not uid:
-            raise ValueError("logical prompt UID required")
+        uid = normalize_prompt_uid(json.loads(record)["prompt_uid"])
         parts = key.rsplit("_", 2)
         if len(parts) != 3:
             raise ValueError("native segment key required")

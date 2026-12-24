@@ -14,6 +14,252 @@ from examples.smoke import FixtureTokenizer
 from long_horizon_rl.training_lineage import training_lineage
 
 
+@pytest.mark.parametrize(
+    "state",
+    [
+        "finished",
+        "consumed",
+        "running",
+        "read_failed",
+        "retry_read_failed",
+        "start_write_failed",
+    ],
+)
+def test_regular_group_does_not_roll_back_an_unacknowledged_publish(
+    monkeypatch, tmp_path, state
+):
+    pytest.importorskip("verl")
+    tq = pytest.importorskip("transfer_queue")
+    from long_horizon_rl.adapters import verl_v1
+    from verl.experimental.agent_loop.agent_loop import _agent_loop_registry
+
+    monkeypatch.setenv("LONG_HORIZON_AUDIT_DIR", str(tmp_path))
+    monkeypatch.delenv("LONG_HORIZON_RECOVERY_GROUPS", raising=False)
+    monkeypatch.setitem(
+        _agent_loop_registry, "review", {"episode_config": {"attempt_n": 1}}
+    )
+    writes, published = [], []
+    startup_fault = state in ("retry_read_failed", "start_write_failed")
+    group_path = tmp_path / "p.group.json"
+    if state == "retry_read_failed":
+        group_path.write_text("{}")
+
+    async def status(*, key, partition_id, tag):
+        writes.append(tag["status"])
+        if tag["status"] == "running" and state == "start_write_failed":
+            raise TimeoutError("injected lost start acknowledgement")
+        if tag["status"] == "finished":
+            raise TimeoutError("injected lost finish acknowledgement")
+
+    def read(partition=None):
+        if state in ("read_failed", "retry_read_failed"):
+            raise OSError("queue read failed")
+        return {
+            partition
+            or "train": (
+                {}
+                if state == "consumed"
+                else {"p": {"is_prompt": True, "status": state, "global_steps": 0}}
+            )
+        }
+
+    async def rows(**kwargs):
+        published.extend(kwargs["keys"])
+
+    async def noop(*args, **kwargs):
+        pass
+
+    async def candidate(*args, **kwargs):
+        return [
+            verl_v1.LongHorizonOutput(
+                prompt_ids=[1],
+                response_ids=[2],
+                response_mask=[1],
+                response_logprobs=[-0.5],
+                reward_score=1.0,
+                metrics=verl_v1.AgentLoopMetrics(),
+                extra_fields={
+                    "trajectory_uid": "p/0",
+                    "termination": "terminal",
+                    "reward_extra_info": {"reward": 1.0},
+                },
+            )
+        ]
+
+    worker = object.__new__(verl_v1.GroupWorker.__ray_metadata__.modified_class)
+    worker.config = SimpleNamespace(
+        actor_rollout_ref=SimpleNamespace(rollout=SimpleNamespace(n=1)),
+        distillation=SimpleNamespace(enabled=False),
+    )
+    worker.qwen4_tokenizer_identity = None
+    worker._run_agent_loop = candidate
+    worker._compute_score = noop
+    worker._compute_teacher_logprobs = noop
+    monkeypatch.setattr(tq, "async_kv_put", status)
+    monkeypatch.setattr(tq, "kv_list", read)
+    monkeypatch.setattr(tq, "async_kv_batch_put", rows)
+
+    async def run():
+        prompt = {
+            "uid": "p",
+            "agent_name": "review",
+            "global_steps": 0,
+            "record_json": json.dumps({"prompt_uid": "p"}),
+        }
+        expected = (
+            nullcontext()
+            if state == "finished"
+            else pytest.raises(verl_v1._GroupPublishStatusUncertain)
+        )
+        with expected:
+            await worker._run_prompt(prompt, {}, {"validate": False})
+        if startup_fault:
+            assert published == []
+            assert writes == (["running"] if state == "start_write_failed" else [])
+            assert not (tmp_path / "p_0.cancelled.json").exists()
+            return
+        assert published == ["p_0_0"]
+        assert writes == ["running", "finished"]
+        assert group_path.exists()
+        assert not (tmp_path / "p_0.cancelled.json").exists()
+        if state != "read_failed":
+            with expected:
+                await worker._run_prompt(prompt, {}, {"validate": False})
+            assert published == ["p_0_0"]
+            assert writes == ["running", "finished"]
+
+    asyncio.run(run())
+
+    if state == "running" or startup_fault:
+        from omegaconf import OmegaConf
+        from verl.trainer.ppo.v1 import trainer_base
+        from verl.trainer.ppo.v1.replay_buffer import ReplayBuffer, ReplayBufferAsync
+        from long_horizon_rl.adapters import verl_compat_v1
+
+        for module, name in (
+            (ReplayBuffer, "_sync_metadata_from_transfer_queue"),
+            (ReplayBuffer, "_horizon_publication_guard"),
+            (trainer_base, "compute_advantage_for_multi_trajectories"),
+            (trainer_base, "_horizon_segmented_grpo"),
+        ):
+            monkeypatch.setattr(
+                module, name, getattr(module, name, False), raising=False
+            )
+        verl_compat_v1.install()
+        replay = ReplayBufferAsync(
+            trainer_mode="separate_async",
+            trainer_config=OmegaConf.create({}),
+            max_off_policy_threshold=2,
+            max_off_policy_strategy="drop",
+            sampler_kwargs=OmegaConf.create({}),
+        )
+        if startup_fault:
+            state = "pending"
+        with pytest.raises(
+            verl_v1._GroupPublishStatusUncertain, match="retained recovery receipt"
+        ):
+            replay.get_sampleable_count(0, "train")
+        if not startup_fault:
+            state = "pending"
+            assert replay.get_sampleable_count(0, "train") == 0
+        state = "finished"
+        assert replay.get_sampleable_count(0, "train") == 1
+
+
+def test_native_grpo_preserves_earlier_segments_after_final_row_rejection(monkeypatch):
+    pytest.importorskip("verl")
+    pytest.importorskip("transfer_queue")
+    import numpy as np
+    import torch
+    from verl.protocol import DataProto
+    from verl.trainer.ppo.v1 import trainer_base
+    from long_horizon_rl.adapters import verl_compat_v1
+
+    for name in ("compute_advantage_for_multi_trajectories", "calculate_debug_metrics"):
+        monkeypatch.setattr(trainer_base, name, getattr(trainer_base, name))
+    monkeypatch.setattr(trainer_base, "_horizon_segmented_grpo", False, raising=False)
+    monkeypatch.setattr(
+        trainer_base, "_horizon_rollout_token_count", False, raising=False
+    )
+    verl_compat_v1.install(streaming=True)
+    for device in ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]:
+        for rows, expected in (
+            ([1, 1, 1], [0.5, 0.5, -0.5]),
+            ([0, 1, 1], [0.0, 0.5, -0.5]),
+            ([1, 0, 1], [0.5, 0.0, -0.5]),
+            ([0, 0, 1], [0.0, 0.0, -0.5]),
+        ):
+            mask = torch.tensor(rows, device=device)[:, None]
+            data = DataProto.from_dict(
+                tensors={
+                    "response_mask": mask,
+                    "token_level_rewards": torch.tensor(
+                        [[1.0], [1.0], [0.0]], device=device
+                    ),
+                },
+                non_tensors={"uid": np.array(["p", "p", "p"], dtype=object)},
+            )
+            result = trainer_base.compute_advantage_for_multi_trajectories(
+                data,
+                ["p_0_0", "p_0_1", "p_1_0"],
+                "grpo",
+                norm_adv_by_std_in_grpo=False,
+            )
+            torch.testing.assert_close(result.batch["response_mask"], mask)
+            torch.testing.assert_close(
+                result.batch["advantages"],
+                torch.tensor(expected, device=device)[:, None],
+            )
+
+
+def test_native_same_checkpoint_redispatch_removes_old_start_receipt(
+    monkeypatch, tmp_path
+):
+    pytest.importorskip("verl")
+    tq = pytest.importorskip("transfer_queue")
+    from omegaconf import OmegaConf
+    from tensordict import TensorDict
+    from verl.trainer.ppo.v1.replay_buffer import ReplayBufferAsync
+    from verl.trainer.ppo.v1.trainer_base import PPOTrainer
+    from long_horizon_rl.adapters import verl_compat_v1
+    from long_horizon_rl.adapters.publication_v1 import (
+        _GroupPublishStatusUncertain,
+        record_uncertain_publication,
+    )
+
+    monkeypatch.setenv("LONG_HORIZON_AUDIT_DIR", str(tmp_path))
+    record_uncertain_publication("train", "p", 4, include_pending=True)
+    tag = {"is_prompt": True, "status": "pending", "global_steps": 4}
+    monkeypatch.setattr(tq, "kv_list", lambda partition_id=None: {"train": {"p": tag}})
+    monkeypatch.setattr(
+        tq, "kv_batch_get", lambda **kwargs: TensorDict({}, batch_size=[1])
+    )
+    monkeypatch.setattr(
+        tq, "kv_batch_put", lambda **kwargs: tag.update(kwargs["tags"][0])
+    )
+    verl_compat_v1.install()
+    replay = ReplayBufferAsync(
+        trainer_mode="separate_async",
+        trainer_config=OmegaConf.create({}),
+        max_off_policy_threshold=2,
+        max_off_policy_strategy="drop",
+        sampler_kwargs=OmegaConf.create({}),
+    )
+    with pytest.raises(_GroupPublishStatusUncertain):
+        replay.get_sampleable_count(4, "train")
+
+    def dispatch(batch):
+        assert replay.get_sampleable_count(4, "train") == 0
+
+    trainer = SimpleNamespace(
+        trainer_mode="separate_async",
+        global_steps=4,
+        _restored_tq_prompt_count=1,
+        agent_loop_manager=SimpleNamespace(generate_sequences=dispatch),
+    )
+    assert PPOTrainer._reissue_inflight_prompts(trainer) == 1
+
+
 @pytest.mark.parametrize("close_fails", [False, True])
 def test_group_waits_for_cleanup_when_environment_start_is_cancelled(
     monkeypatch, tmp_path, close_fails
@@ -396,6 +642,7 @@ def test_scored_timeouts_through_native_worker(monkeypatch, tmp_path, final_ack_
             0
         ]["reward_extra_info"]
         assert payloads[-1]["partition_id"] == "val"
+        assert "reward" not in info
         assert (info["submitted"], info["strict_success"]) == (1.0, 1.0)
 
         await worker._run_prompt(

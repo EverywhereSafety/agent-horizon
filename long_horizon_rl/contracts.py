@@ -7,7 +7,15 @@ MAX_TIMEOUT_REWARD = 2.0**48
 
 
 class EpisodeCleanupError(RuntimeError):
-    """An episode cannot confirm that its environment has closed."""
+    """An episode cannot confirm that execution or generation has stopped."""
+
+
+def normalize_prompt_uid(value):
+    if type(value) is int:
+        return str(value)
+    if isinstance(value, str) and value:
+        return value
+    raise ValueError("logical prompt UID required")
 
 
 @dataclass
@@ -114,6 +122,7 @@ class Generation:
     served_version: int
     # Inclusive range for this generate call, not per-token exact provenance.
     max_served_version: Optional[int] = None
+    legacy_tool_protocol: bool = False
 
     def validate(self, cap):
         if len(self.token_ids) != len(self.log_probs) or len(self.token_ids) > cap:
@@ -203,6 +212,7 @@ class EpisodeResult:
     terminal_metrics: Dict = field(default_factory=dict)
     tool_error_count: int = 0
     timeout_assessment: Optional[Dict] = None
+    initial_dispatch_version: Optional[int] = None
 
     @property
     def min_served_version(self):

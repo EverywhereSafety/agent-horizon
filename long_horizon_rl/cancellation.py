@@ -2,6 +2,12 @@
 
 import asyncio
 from contextvars import ContextVar
+from .contracts import EpisodeCleanupError
+
+
+def _consume_abort_error(future):
+    if not future.cancelled():
+        future.exception()
 
 
 def cancel_aware_client(client, timeout=10, on_abort=None):
@@ -34,30 +40,38 @@ def cancel_aware_client(client, timeout=10, on_abort=None):
                 return await super().generate(*args, **kwargs)
             except asyncio.CancelledError:
                 if "server" in state and "request_id" in state:
-                    result = await asyncio.wait_for(
-                        asyncio.shield(
+                    try:
+                        abort = asyncio.ensure_future(
                             state["server"].abort_request.remote(
                                 state["request_id"], reset_prefix_cache=False
                             )
-                        ),
-                        timeout,
-                    )
-                    # Already-finished requests make cancellation idempotent.
-                    if not result.get("aborted") and "not found" not in result.get(
-                        "error", ""
-                    ):
-                        raise RuntimeError(
-                            f"Generation abort was not acknowledged: {result}"
                         )
-                    if on_abort is not None:
-                        receipt = on_abort(
-                            {
-                                "request_id": state["request_id"],
-                                "acknowledgement": result,
-                            }
+                        abort.add_done_callback(_consume_abort_error)
+                        result = await asyncio.wait_for(asyncio.shield(abort), timeout)
+                        # The pinned endpoint returns this for already-finished requests.
+                        missing = (
+                            result.get("error")
+                            == f"Request {state['request_id']} not found"
                         )
-                        if asyncio.iscoroutine(receipt):
-                            await receipt
+                        if result.get("aborted") is not True and not missing:
+                            raise EpisodeCleanupError(
+                                f"Generation abort was not acknowledged: {result}"
+                            )
+                        if on_abort is not None:
+                            receipt = on_abort(
+                                {
+                                    "request_id": state["request_id"],
+                                    "acknowledgement": result,
+                                }
+                            )
+                            if asyncio.iscoroutine(receipt):
+                                await receipt
+                    except EpisodeCleanupError:
+                        raise
+                    except (Exception, asyncio.CancelledError) as exc:
+                        raise EpisodeCleanupError(
+                            f"Could not confirm generation abort for {state['request_id']}"
+                        ) from exc
                 raise
             finally:
                 request_state.reset(token)

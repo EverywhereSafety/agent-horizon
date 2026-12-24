@@ -11,6 +11,7 @@ from verl.utils.tensordict_utils import (
 )
 from long_horizon_rl.trajectory_weighting import trajectory_weights
 from long_horizon_rl.training_lineage import training_lineage
+from long_horizon_rl.contracts import normalize_prompt_uid
 from long_horizon_rl.timeline import record_event, timeline_enabled
 from .progress import ProgressMixin
 from .separate_lifecycle import DedicatedRolloutLifecycleMixin
@@ -74,7 +75,7 @@ class TrajectoryTrainer(
                     group_uid=uid,
                     partition="train",
                     dispatch_version=self.global_steps,
-                    prompt_uid=json.loads(record)["prompt_uid"],
+                    prompt_uid=normalize_prompt_uid(json.loads(record)["prompt_uid"]),
                 )
         return super()._submit_batch_to_rollout(batch)
 
@@ -189,7 +190,9 @@ class TrajectoryTrainer(
             records = records.tolist()
         if records is None:
             raise ValueError("single-pass experiment requires logical record IDs")
-        self._single_pass_guard.admit([json.loads(r)["prompt_uid"] for r in records])
+        self._single_pass_guard.admit(
+            [normalize_prompt_uid(json.loads(r)["prompt_uid"]) for r in records]
+        )
         return batch
 
     def _add_batch_to_generate(self):

@@ -72,6 +72,7 @@ async def main():
         # Method uses super(); fake must really be an instance of GroupWorker.
         worker = object.__new__(worker_class)
         worker.__dict__.update(fake.__dict__)
+        worker.qwen4_tokenizer_identity = None
         original_put, original_batch = tq.async_kv_put, tq.async_kv_batch_put
         tq.async_kv_put = status
         tq.async_kv_batch_put = capture
@@ -89,7 +90,20 @@ async def main():
                 )
             )
             for _ in range(4):
-                await started.get()
+                next_start = asyncio.create_task(started.get())
+                try:
+                    done, _ = await asyncio.wait(
+                        (task, next_start), return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if task in done:
+                        await task
+                        raise RuntimeError(
+                            f"group exited before starting all candidates: {statuses}"
+                        )
+                finally:
+                    if not next_start.done():
+                        next_start.cancel()
+                        await asyncio.gather(next_start, return_exceptions=True)
             assert not publications
             ready.set()
             await task

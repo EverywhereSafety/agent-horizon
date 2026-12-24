@@ -24,10 +24,12 @@ class Tokenizer:
 
 
 @pytest.mark.parametrize("thinking,effort", [(False, "off"), (True, "high")])
-def test_qwen4_tool_roles_and_thinking_prefix(thinking, effort):
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_qwen4_tool_roles_and_thinking_prefix(thinking, effort, wrapped):
     native = Tokenizer()
     schema = {"name": "lookup", "parameters": {"type": "object"}}
-    adapter = Qwen4Tokenizer(native, [schema], enable_thinking=thinking)
+    supplied = {"type": "function", "function": schema} if wrapped else schema
+    adapter = Qwen4Tokenizer(native, [supplied], enable_thinking=thinking)
     messages = [{"role": "user", "content": "Look up two records."}]
     assert adapter.initial(messages) == [1, 2]
     assert native.render == (

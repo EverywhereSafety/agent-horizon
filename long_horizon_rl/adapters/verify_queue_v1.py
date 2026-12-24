@@ -2,6 +2,7 @@
 
 import json
 import math
+from collections import defaultdict
 from pathlib import Path
 
 import transfer_queue as tq
@@ -12,11 +13,15 @@ from long_horizon_rl.diagnostics.provenance_check import check_segments, read_au
 
 
 def verify_queue_batch(batch):
-    tags = {
-        key: tag
-        for key, tag in zip(batch.keys, batch.tags)
-        if not tag.get("is_padding")
-    }
+    if len(batch.keys) != len(batch.tags):
+        raise ValueError("queue provenance keys and tags are unaligned")
+    tags = {}
+    for key, tag in zip(batch.keys, batch.tags):
+        if tag.get("is_padding"):
+            continue
+        if key in tags:
+            raise ValueError(f"duplicate queue key {key}")
+        tags[key] = tag
     keys = list(tags)
     if not keys:
         return
@@ -31,9 +36,13 @@ def verify_queue_batch(batch):
         extras = extras.tolist()
     if extras is None or len(extras) != len(keys):
         raise ValueError("missing queue rollout provenance")
-    rows = zip(*(data[name].unbind() for name in names))
+    columns = [data[name].unbind() for name in names]
+    if any(len(column) != len(keys) for column in columns):
+        raise ValueError("missing queue rollout tensors")
     checked = {}
-    for key, extra, (prompt, response, mask, probs) in zip(keys, extras, rows):
+    seen = defaultdict(set)
+    sessions = defaultdict(dict)
+    for key, extra, (prompt, response, mask, probs) in zip(keys, extras, zip(*columns)):
         uid = extra["trajectory_uid"]
         audit = Path(extra["audit_path"])
         if audit not in checked:
@@ -48,14 +57,26 @@ def verify_queue_batch(batch):
                 result["trajectory_uid"],
                 assessment,
                 cache["summary"],
-                {segment.turn_start: segment for segment in segments},
+                {
+                    segment.turn_start: segment
+                    for segment in segments
+                    if any(segment.response_mask)
+                },
             )
         cached_uid, assessment, summary, segments = checked[audit]
         prefix = uid + "/turn-"
         identity = extra["segment_uid"]
         if uid != cached_uid or not identity.startswith(prefix):
             raise ValueError(f"queue trajectory identity changed for {key}")
-        segment = segments[int(identity[len(prefix) :])]
+        turn = int(identity[len(prefix) :])
+        if turn not in segments or turn in seen[audit]:
+            raise ValueError(f"unexpected or duplicate queue segment {identity}")
+        seen[audit].add(turn)
+        segment = segments[turn]
+        group, session, _ = key.rsplit("_", 2)
+        group_path = audit.with_name(f"{group}.group.json")
+        if sessions[group_path].setdefault(int(session), uid) != uid:
+            raise ValueError(f"queue session identity changed for {key}")
         actual_probs = probs.tolist()
         if (
             prompt.tolist() != segment.prompt_ids
@@ -74,3 +95,12 @@ def verify_queue_batch(batch):
             or tags[key].get("max_global_steps") != summary["max_served_version"]
         ):
             raise ValueError(f"queue rollout provenance changed for {key}")
+
+    for audit, (_, _, _, segments) in checked.items():
+        if seen[audit] != segments.keys():
+            raise ValueError(f"missing queue segments for {audit}")
+    for group_path, found in sessions.items():
+        if group_path.exists():
+            selected = json.loads(group_path.read_text())["selected_trajectories"]
+            if found != dict(enumerate(selected)):
+                raise ValueError(f"missing or changed queue sessions for {group_path}")

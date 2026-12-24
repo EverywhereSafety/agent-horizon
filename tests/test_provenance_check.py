@@ -119,3 +119,21 @@ def test_queue_provenance_checks_actual_rows_and_admission_tags(tmp_path, monkey
     tag["max_global_steps"] = 5
     with pytest.raises(ValueError, match="provenance changed"):
         module.verify_queue_batch(batch)
+    tag["max_global_steps"] = 4
+    second = deepcopy(segment)
+    second.turn_start = 1
+    cache["result"]["segments"].append(asdict(second))
+    audit.with_suffix(".replay.json").write_text(json.dumps(cache))
+    audit.write_text((json.dumps(row) + "\n") * 2)
+    with pytest.raises(ValueError, match="missing queue segments"):
+        module.verify_queue_batch(batch)
+    for name, tensor in list(fields.items()):
+        if torch.is_tensor(tensor):
+            fields[name] = torch.cat([tensor, tensor])
+    fields["extra_fields"] *= 2
+    with pytest.raises(ValueError, match="duplicate queue segment"):
+        module.verify_queue_batch(
+            SimpleNamespace(
+                keys=["g_0_0", "g_0_1"], tags=[tag, tag], partition_id="train"
+            )
+        )

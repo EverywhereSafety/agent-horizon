@@ -16,9 +16,14 @@ class PersistentRetentionCallback(CheckpointCallback):
             "checkpoint_retention_count",
             self.config.trainer.get("max_actor_ckpt_to_keep", 2),
         )
-        if keep is None:
-            return
-        removed = prune_checkpoints(Path(checkpoint_dir).parent, global_step, keep)
+        components = ["actor"]
+        if trainer.trainer_mode != "sync":
+            components.append("transfer_queue")
+        if trainer.use_critic:
+            components.append("critic")
+        removed = prune_checkpoints(
+            Path(checkpoint_dir).parent, global_step, keep, required=components
+        )
         receipt = Path(checkpoint_dir) / "retention.json"
         tmp = receipt.with_suffix(".tmp")
         tmp.write_text(
