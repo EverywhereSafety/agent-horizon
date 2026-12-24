@@ -73,6 +73,15 @@ class Contracts(unittest.TestCase):
         with self.assertRaises(ValueError):
             replay.add([result(version=1)])
 
+    def test_serving_lag_before_first_dispatch_is_valid_provenance(self):
+        replay = VersionedReplay(max_lag=1)
+        replay.version = 7
+        trajectory = result(version=3)
+        trajectory.initial_dispatch_version = 4
+        trajectory.dispatch_version = 7
+        replay.add([trajectory])
+        self.assertEqual(replay.take(), [trajectory])
+
 
 class AsyncContracts(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_acknowledgement(self):

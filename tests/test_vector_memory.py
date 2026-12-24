@@ -15,6 +15,14 @@ class Encoder:
 
 
 class VectorMemoryTests(unittest.TestCase):
+    def test_global_retrieval_stays_in_global_tier_with_encoder(self):
+        memory = {"global": {"0": "global note"}, "archival": {"0": "automobile"}}
+        request = {"operate": "global_memory_retrieve", "query": "vehicle"}
+        self.assertEqual(
+            operate(memory, request, encoder=Encoder())["matches"], {"0": "global note"}
+        )
+        self.assertNotIn("_archival_vector_index", memory)
+
     def test_semantic_retrieval_update_delete_and_json_resume(self):
         m = {}
         encoder = Encoder()

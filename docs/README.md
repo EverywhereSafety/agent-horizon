@@ -1,13 +1,8 @@
 # Agent Horizon documentation
 
-[Website](https://everywheresafety.github.io/agent-horizon/) ·
-[Blog](https://everywheresafety.github.io/blog/murdoku-as-vhd/) ·
-[Installation and training quickstart](../README.md)
+[Website](https://everywheresafety.github.io/agent-horizon/) · [Blog](https://everywheresafety.github.io/blog/murdoku-as-vhd/) · [Installation and training quickstart](../README.md)
 
-Start with [how episodes continue across context windows](../README.md#how-it-works).
-Then connect your task through the [environment interface](guides/environments.md)
-and follow the [training quickstart](../README.md#get-started). Runtime setup and
-qualification commands live in [runtime checks](reference/runtime-checks.md).
+Start with [how episodes continue across context windows](../README.md#how-it-works). Then connect your task through the [environment interface](guides/environments.md) and follow the [training quickstart](../README.md#get-started). Runtime setup and qualification commands live in [runtime checks](reference/runtime-checks.md).
 
 ## Guides
 

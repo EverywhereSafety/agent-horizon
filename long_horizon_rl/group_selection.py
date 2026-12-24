@@ -83,14 +83,22 @@ async def select_attempts(factory, uids, retain, predicate, ledger, cancel_timeo
     """
     if not 0 < retain <= len(uids) or len(set(uids)) != len(uids):
         raise ValueError("invalid candidate identities")
+    available = [uid for uid in uids if not ledger.path(uid).exists()]
+    if len(available) < retain:
+        raise RuntimeError(
+            f"insufficient valid trajectories ({len(available)}/{retain}): "
+            "remaining candidates are permanently cancelled"
+        )
     order = {}
     counter = 0
 
     async def run(uid):
         nonlocal counter
-        ledger.check(uid)
         try:
+            ledger.check(uid)
             return await factory(uid)
+        except CancelledTrajectory:
+            raise
         except Exception as exc:
             path = ledger.path(uid).with_name(
                 ledger.path(uid).name.replace(".cancelled.json", ".failure.json")
@@ -114,7 +122,7 @@ async def select_attempts(factory, uids, retain, predicate, ledger, cancel_timeo
             order[uid] = counter
             counter += 1
 
-    tasks = {asyncio.create_task(run(uid)): uid for uid in uids}
+    tasks = {asyncio.create_task(run(uid)): uid for uid in available}
     pending = set(tasks)
     selected = []
     chosen = set()
@@ -135,6 +143,8 @@ async def select_attempts(factory, uids, retain, predicate, ledger, cancel_timeo
         for task in done:
             if not task.cancelled():
                 exc = task.exception()
+                if isinstance(exc, CancelledTrajectory):
+                    continue
                 # An ordinary failed attempt can be settled before selection.
                 # A cleanup failure always blocks publication.
                 if isinstance(exc, EpisodeCleanupError) or (

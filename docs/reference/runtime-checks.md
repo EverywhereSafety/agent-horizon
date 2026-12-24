@@ -1,15 +1,12 @@
 # Runtime checks
 
-Use the pinned versions in [runtime.json](../../configs/runtime.json). Validate the
-model, serving backend and tool runtime for the context and batch configuration
-used by your deployment.
+Use the pinned versions in [runtime.json](../../configs/runtime.json). Validate the model, serving backend and tool runtime for the context and batch configuration used by your deployment.
 
 ## Runtime setup
 
 Distributed training uses Linux, Python 3.12, NVIDIA GPUs and a compatible CUDA runtime. `scripts/bootstrap.sh` prepares the pinned veRL, PyTorch, vLLM, Transformers and TransferQueue environment plus an isolated tool runtime. Bootstrap the pinned veRL v0.10.0 release in a fresh checkout. Its lockfile resolves the default FSDP and optional Megatron environments against the same vLLM release. On hosts whose glibc is too old for the locked Transformer Engine wheel, use `LONG_HORIZON_FSDP_SKIP_TE=1 bash scripts/bootstrap.sh` for dense FSDP models that run without Transformer Engine. Megatron still uses the lockfile wheel. Isolated task execution requires Linux bubblewrap. See [backend compatibility](architecture.md#backend-compatibility) for the current model and input adapter.
 
-GPU layout, precision, offload and batching are training configuration choices.
-The default launcher uses four GPUs; choose capacity for your model and context.
+GPU layout, precision, offload and batching are training configuration choices. The default launcher uses four GPUs; choose capacity for your model and context.
 
 ## Model qualification
 
@@ -31,14 +28,11 @@ Set `LONG_HORIZON_MODEL_PATH` to the selected checkpoint. Its text chat template
 | Context-clear policy coverage | `scripts/checks/verify_context_clear.py` |
 | Generation/update overlap | `scripts/checks/summarize_infra_overlap.py` |
 
-CPU contract tests exercise state, token masks and recovery logic. GPU checks
-exercise the actual serving and training configuration. Keep model identity,
-runtime configuration, resource layout and check results with the run artifacts.
+CPU contract tests exercise state, token masks and recovery logic. GPU checks exercise the actual serving and training configuration. Keep model identity, runtime configuration, resource layout and check results with the run artifacts.
 
 The Agent Horizon V1 launcher reports raw rollout/actor log-probability mismatch count, maximum absolute difference and mean absolute difference when rollout log-probabilities are enabled and the actor recomputes its old log-probabilities. Only tokens in the response loss mask contribute. The mismatch count sums across the weight-sync interval. When validating numerical alignment, compare rollout and actor scores at the same policy version. An async run can also register differences from policy lag.
 
-[Context](../guides/context.md) · [Async execution](../guides/async.md) ·
-[Recovery](../guides/recovery.md) · [Capacity](../guides/context.md)
+[Context](../guides/context.md) · [Async execution](../guides/async.md) · [Recovery](../guides/recovery.md) · [Capacity](../guides/context.md)
 
 ## Local regression tests
 
@@ -47,9 +41,7 @@ python -m pip install -e '.[test]'
 python -m pytest tests -q
 ```
 
-The test extra supplies CPU tensor and configuration dependencies. Tests needing
-Linux bubblewrap skip when it is unavailable; GPU/backend checks in the table
-run separately in the pinned training runtime.
+The test extra supplies CPU tensor and configuration dependencies. Tests needing Linux bubblewrap skip when it is unavailable; GPU/backend checks in the table run separately in the pinned training runtime.
 
 ## Directory conventions
 

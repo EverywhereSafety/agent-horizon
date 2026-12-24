@@ -1,19 +1,12 @@
 # Architecture
 
-Agent Horizon provides episode execution and training integration for stateful,
-long-horizon agents on veRL.
+Agent Horizon provides episode execution and training integration for stateful, long-horizon agents on veRL.
 
-Environment plugins provide task state, tools and rewards. The optional Murdoku
-package on `refactor/murdoku-demo` connects Murdoku Lab to this interface and adds
-collection, evaluation and training-data utilities.
+Environment plugins provide task state, tools and rewards. The optional Murdoku package on `refactor/murdoku-demo` connects Murdoku Lab to this interface and adds collection, evaluation and training-data utilities.
 
-Trainer plugins provide custom objectives through an independent package entry
-point. [Trainer extensions](trainer-plugins.md) describes registration and async
-checkpoint integration.
+Trainer plugins provide custom objectives through an independent package entry point. [Trainer extensions](trainer-plugins.md) describes registration and async checkpoint integration.
 
-Deployment supplies GPU resources, runtime paths, model caches and scheduling.
-Environment records keep model-facing messages separate from trusted grader
-fields.
+Deployment supplies GPU resources, runtime paths, model caches and scheduling. Environment records keep model-facing messages separate from trusted grader fields.
 
 ## Runtime layers
 
@@ -29,11 +22,7 @@ flowchart LR
     D[External deployment] --> V
 ```
 
-The environment owns task state, observations and reward. The episode runtime
-owns interaction order, context transitions and sampled trajectories. The backend
-adapter owns distributed generation, actor updates, transfer and checkpoint
-integration. An algorithm extension owns its objective; a deployment chooses
-resources, paths and scheduling.
+The environment owns task state, observations and reward. The episode runtime owns interaction order, context transitions and sampled trajectories. The backend adapter owns distributed generation, actor updates, transfer and checkpoint integration. An algorithm extension owns its objective; a deployment chooses resources, paths and scheduling.
 
 ## Find the code
 
@@ -50,18 +39,11 @@ resources, paths and scheduling.
 | Custom algorithms | `trainer_plugins.py`; implementations in independent packages |
 | Diagnostics | `agent_preflight.py`, `diagnostics/` and `scripts/checks/` |
 
-Paths in the table are relative to `long_horizon_rl/`. Shared runtime modules keep stable import paths in this package; diagnostics
-live in `diagnostics/`; backend-specific code lives under
-`adapters/`, and environments register independently under `environments/`.
+Paths in the table are relative to `long_horizon_rl/`. Shared runtime modules keep stable import paths in this package; diagnostics live in `diagnostics/`; backend-specific code lives under `adapters/`, and environments register independently under `environments/`.
 
 ## Backend compatibility
 
-The core episode and environment contracts are model-independent. The current
-veRL adapter uses `QwenTokenizer` for ChatML tool-response framing and thinking
-prefixes, and publishes text-only inputs. Additional model chat templates and
-multimodal training belong in backend adapters; the Murdoku visual data interface
-is separate from this text-training adapter. Runtime pins identify the supported
-backend revision because the adapters extend veRL V1 internals.
+The core episode and environment contracts are model-independent. The current veRL adapter uses `QwenTokenizer` for ChatML tool-response framing and thinking prefixes, and publishes text-only inputs. Additional model chat templates and multimodal training belong in backend adapters; the Murdoku visual data interface is separate from this text-training adapter. Runtime pins identify the supported backend revision because the adapters extend veRL V1 internals.
 
 ## Repository entry points
 
@@ -80,17 +62,11 @@ backend revision because the adapters extend veRL V1 internals.
 - `examples/deployment/`: optional Ray cluster setup, separate from training.
 - `examples/murdoku/` on the demo branch: task bridge and collection/SFT utilities.
 
-Changing context must preserve the training record of earlier actions. Async
-admission must account for dispatch policy versions. Recovery must restore a
-consistent episode/queue boundary. These are framework contracts, independent
-of a puzzle, objective or GPU cluster.
+Changing context must preserve the training record of earlier actions. Async admission must account for dispatch policy versions. Recovery must restore a consistent episode/queue boundary. These are framework contracts, independent of a puzzle, objective or GPU cluster.
 
 ## Shared task tools
 
-`PythonWorkspace`, `PythonTool`, note persistence and context notices are CPU-only
-components. Task packages can reuse them directly and subclass `PythonTool` to
-select a runtime. Murdoku Lab owns its prompt, text/vision observation profiles
-and fresh replay; the demo imports them rather than maintaining another protocol.
+`PythonWorkspace`, `PythonTool`, note persistence and context notices are CPU-only components. Task packages can reuse them directly and subclass `PythonTool` to select a runtime. Murdoku Lab owns its prompt, text/vision observation profiles and fresh replay; the demo imports them rather than maintaining another protocol.
 
 ## Development
 

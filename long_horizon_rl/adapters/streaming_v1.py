@@ -12,6 +12,12 @@ from verl.utils.debug import marked_timer
 from verl.utils.tensordict_utils import get_non_tensor_data
 
 from long_horizon_rl.timeline import record_event
+from long_horizon_rl.adapters.verl_compat_v1 import (
+    ROLLOUT_DIFF_MAX,
+    ROLLOUT_DIFF_MEAN,
+    ROLLOUT_MISMATCH_COUNT,
+    ROLLOUT_VALID_TOKENS,
+)
 
 
 def stream_batch_multiple(config, dp_size):
@@ -141,6 +147,8 @@ def stream_step(trainer, metrics, timing_raw, group_count):
     actor_chunks, summed_loss, admitted = 0, 0.0, 0
     prepared = []
     original_masks = []
+    mismatch_count = scored_tokens = 0
+    difference_sum = difference_max = 0.0
     finishing = False
     opened = False
     trainer._last_batch_lineage_step = None
@@ -214,7 +222,26 @@ def stream_step(trainer, metrics, timing_raw, group_count):
                 key for key, tag in zip(batch.keys, batch.tags) if tag.get("is_padding")
             )
             with marked_timer("old_log_prob", timing_raw, color="blue"):
-                batch = trainer._compute_old_log_prob(batch, metrics=metrics)
+                chunk_metrics = {}
+                batch = trainer._compute_old_log_prob(batch, metrics=chunk_metrics)
+                metrics.update(chunk_metrics)
+                if ROLLOUT_MISMATCH_COUNT in chunk_metrics:
+                    count = chunk_metrics[ROLLOUT_VALID_TOKENS]
+                    mismatch_count += chunk_metrics[ROLLOUT_MISMATCH_COUNT]
+                    scored_tokens += count
+                    if count:
+                        difference_sum += chunk_metrics[ROLLOUT_DIFF_MEAN] * count
+                        difference_max = max(
+                            difference_max, chunk_metrics[ROLLOUT_DIFF_MAX]
+                        )
+                    metrics[ROLLOUT_MISMATCH_COUNT] = mismatch_count
+                    metrics[ROLLOUT_VALID_TOKENS] = scored_tokens
+                    metrics[ROLLOUT_DIFF_MAX] = (
+                        difference_max if scored_tokens else math.nan
+                    )
+                    metrics[ROLLOUT_DIFF_MEAN] = (
+                        difference_sum / scored_tokens if scored_tokens else math.nan
+                    )
             if save_masks:
                 train_keys = [
                     key

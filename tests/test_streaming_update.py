@@ -12,6 +12,12 @@ import torch
 
 from long_horizon_rl.training_lineage import training_lineage
 from long_horizon_rl.trajectory_weighting import trajectory_weights
+from long_horizon_rl.adapters.verl_compat_v1 import (
+    ROLLOUT_DIFF_MAX,
+    ROLLOUT_DIFF_MEAN,
+    ROLLOUT_MISMATCH_COUNT,
+    ROLLOUT_VALID_TOKENS,
+)
 
 
 @pytest.fixture
@@ -202,6 +208,26 @@ def run_fixture(
             trace.append("old_log_prob")
             for before, after in zip(original, actor_model.parameters()):
                 torch.testing.assert_close(before, after)
+            diffs = [
+                abs(old - rollout)
+                for key in batch.keys
+                for old, rollout, use in zip(
+                    rollouts[key]["old"],
+                    rollouts[key]["behavior"],
+                    rollouts[key]["mask"],
+                )
+                if use
+            ]
+            metrics.update(
+                {
+                    ROLLOUT_VALID_TOKENS: len(diffs),
+                    ROLLOUT_MISMATCH_COUNT: sum(diff != 0 for diff in diffs),
+                    ROLLOUT_DIFF_MAX: max(diffs, default=float("nan")),
+                    ROLLOUT_DIFF_MEAN: (
+                        sum(diffs) / len(diffs) if diffs else float("nan")
+                    ),
+                }
+            )
             return batch
 
         def _stage_call(self, stage, function, *args, **kwargs):
@@ -297,6 +323,9 @@ def test_full_update_matches_streaming_and_old_policy_prefetch(
         assert journal["lineage"]["policy_tokens"] == 10
         assert journal["lineage"]["timeout_segments"] == assessments
         assert metrics["evicted"] == 6
+        assert metrics[ROLLOUT_MISMATCH_COUNT] == metrics[ROLLOUT_VALID_TOKENS] == 10
+        for name in (ROLLOUT_DIFF_MAX, ROLLOUT_DIFF_MEAN):
+            assert metrics[name] == pytest.approx(full[1][name])
         assert metrics["actor/loss"] == pytest.approx(
             full[1]["actor/loss"], rel=1e-10, abs=1e-12
         )

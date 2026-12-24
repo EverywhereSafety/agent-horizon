@@ -38,26 +38,22 @@ class VersionedReplay:
         for r in group:
             for s in r.segments:
                 s.validate()
-            if (
-                not r.dispatch_version
-                <= r.min_served_version
-                <= r.max_served_version
-                <= self.version
+            initial = r.initial_dispatch_version
+            if not (
+                0 <= r.dispatch_version <= self.version
+                and 0 <= r.min_served_version <= r.max_served_version <= self.version
+                and (initial is None or 0 <= initial <= r.dispatch_version)
             ):
                 raise ValueError("invalid policy version lineage")
         self.ready[uid] = group
 
     def take(self):
         for uid in sorted(
-            self.ready, key=lambda u: min(r.min_served_version for r in self.ready[u])
+            self.ready, key=lambda u: min(r.dispatch_version for r in self.ready[u])
         ):
             group = self.ready.pop(uid)
             self.consumed.add(uid)
-            if any(
-                self.version - min(r.dispatch_version, r.min_served_version)
-                > self.max_lag
-                for r in group
-            ):
+            if any(self.version - r.dispatch_version > self.max_lag for r in group):
                 continue
             return group
         return None

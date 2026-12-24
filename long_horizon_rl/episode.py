@@ -4,18 +4,48 @@ import time
 import json
 import math
 import inspect
+import os
 from .parser import parse_actions
 from .memory import operate, operate_notes
 from .context_feedback import warning_notice, clear_notice
 from pathlib import Path
 from dataclasses import asdict
-from .contracts import MAX_TIMEOUT_REWARD, EpisodeCleanupError, EpisodeResult, Segment
+from .contracts import (
+    MAX_TIMEOUT_REWARD,
+    EpisodeCleanupError,
+    EpisodeResult,
+    Segment,
+    normalize_prompt_uid,
+)
+from .diagnostics.provenance_check import FINALIZATION_RECORD, read_audit_rows
 from .sandbox import (
     IsolatedEnvironment,
     SandboxInvalidTimeoutScore,
     SandboxTimeoutScoreUnavailable,
 )
 from .timeline import measure
+
+
+def _audit_error_count(rows):
+    return sum(
+        bool(reply.get("error"))
+        for row in rows
+        for reply in row.get("observation", {}).get(
+            "tool_results", [row.get("observation", {})]
+        )
+    )
+
+
+def _validate_committed_audit(handle, state):
+    count = errors = 0
+    for row in read_audit_rows(handle, state["audit_offset"]):
+        if row.get("turn") != count:
+            raise ValueError("committed audit turns are unaligned")
+        errors += _audit_error_count((row,))
+        count += 1
+    if count != state["next_turn"]:
+        raise ValueError("committed audit is missing turns")
+    return errors
 
 
 async def _run_episode(
@@ -31,6 +61,7 @@ async def _run_episode(
     checkpoint_interval=10,
     restored=None,
     timings=None,
+    deadline=None,
 ):
     """Backend generates exact IDs + probabilities; text is only a tool parser sidecar.
 
@@ -86,6 +117,7 @@ async def _run_episode(
 
     segment = None
     start_turn = 0
+    initial_dispatch = dispatch_version
     if restored:
         elapsed_before = restored.get("elapsed_seconds", 0.0)
         memory = restored["memory"]
@@ -99,46 +131,40 @@ async def _run_episode(
             "generated_tokens", sum(len(row["output_ids"]) for row in audit)
         )
         tool_error_count = restored.get("tool_error_count")
-        if tool_error_count is None:
-            rows = audit
-            if audit_path is not None and Path(audit_path).exists():
-                # Old continuations lack the independent count; recover only
-                # committed rows, excluding any post-checkpoint file tail.
-                rows = []
-                with Path(audit_path).open() as handle:
-                    offset = restored.get("audit_offset", 0)
-                    while handle.tell() < offset:
-                        line = handle.readline()
-                        if not line:
-                            raise ValueError("incomplete committed audit")
-                        rows.append(json.loads(line))
-            tool_error_count = sum(
-                bool(reply.get("error"))
-                for row in rows
-                for reply in row.get("observation", {}).get(
-                    "tool_results", [row.get("observation", {})]
-                )
-            )
         start_turn = restored["next_turn"]
+        initial_dispatch = restored.get("initial_dispatch_version")
         if config.context_feedback_enabled:
             feedback.update(restored.get("context_feedback", {}))
             if feedback["notice"]:
                 active_segment = segment
                 set_notice(feedback["notice"])
                 segment = active_segment
-        state_restore = env.restore(restored["environment"])
-        if inspect.isawaitable(state_restore):
-            await state_restore
     audit_file = None
     try:
         if audit_path is not None:
             path = Path(audit_path)
             path.parent.mkdir(parents=True, exist_ok=True)
-            audit_file = path.open("r+" if restored and path.exists() else "x")
-            if restored:
+            try:
+                audit_file = path.open("r+" if restored else "x", encoding="utf-8")
+            except FileNotFoundError as exc:
+                raise ValueError("committed audit file is missing") from exc
+        if restored:
+            if audit_file is not None:
+                audited_errors = _validate_committed_audit(audit_file.buffer, restored)
+            else:
+                audited_errors = _audit_error_count(audit)
+            if tool_error_count is None:
+                tool_error_count = audited_errors
+            _check_deadline(deadline)
+            state_restore = env.restore(restored["environment"])
+            if inspect.isawaitable(state_restore):
+                await state_restore
+            _check_deadline(deadline)
+            if audit_file is not None:
                 audit_file.seek(restored["audit_offset"])
                 audit_file.truncate()
         for turn in range(start_turn, max_turns):
+            _check_deadline(deadline)
             if (
                 config.max_generated_tokens is not None
                 and generated_tokens >= config.max_generated_tokens
@@ -217,13 +243,15 @@ async def _run_episode(
             if cap <= 0:
                 reason = "context_overflow"
                 break
-            if segment is None:
+            if segment is None or ids != segment.prompt_ids + segment.response_ids:
                 segment = Segment(list(ids), turn_start=turn)
                 segments.append(segment)
+            _check_deadline(deadline)
             with measure(timings, "generation"):
                 generation = await backend.generate(
                     ids, cap, dispatch_version, trajectory_uid, turn
                 )
+            _check_deadline(deadline)
             generation.validate(cap)
             generated_tokens += len(generation.token_ids)
             if timings is not None:
@@ -241,9 +269,12 @@ async def _run_episode(
             action = {}
             actions = []
             observations = []
-            memory_changed = False
+            memory_boundary = False
+            legacy_tools = getattr(generation, "legacy_tool_protocol", False)
             try:
-                actions = parse_actions(generation.text, record.get("tool_schemas"))
+                actions = parse_actions(
+                    generation.text, record.get("tool_schemas"), legacy=legacy_tools
+                )
             except (ValueError, KeyError, TypeError) as exc:
                 observations = [{"error": str(exc), "done": False}]
             terminal = None
@@ -258,21 +289,33 @@ async def _run_episode(
                     continue
                 try:
                     if action.get("tool") == "memory_write":
-                        key, value = action["key"], action["value"]
+                        args = (
+                            action if legacy_tools else action.get("arguments", action)
+                        )
+                        key, value = args["key"], args["value"]
                         if not isinstance(key, str) or not isinstance(value, str):
                             raise ValueError("memory strings required")
                         memory[key] = value
-                        memory_changed = True
+                        memory_boundary = True
                         reply = {"stored": key, "done": False}
                     elif action.get("tool") == "memory_read":
-                        reply = {"value": memory.get(action["key"]), "done": False}
+                        args = (
+                            action if legacy_tools else action.get("arguments", action)
+                        )
+                        key = args["key"]
+                        if not legacy_tools and not isinstance(key, str):
+                            raise ValueError("memory key must be a string")
+                        reply = {"value": memory.get(key), "done": False}
                     elif action.get("tool") == "memory":
                         reply = operate_notes(memory, action.get("arguments", {}))
                     elif action.get("tool") == "operational_memory":
                         reply = operate(
-                            memory, action.get("arguments", {}), encoder=memory_encoder
+                            memory,
+                            action.get("arguments", {}),
+                            encoder=memory_encoder,
+                            legacy=legacy_tools,
                         )
-                        memory_changed = True
+                        memory_boundary = True
                     else:
                         with measure(timings, "tools"):
                             reply = env.step(action)
@@ -280,6 +323,7 @@ async def _run_episode(
                                 reply = await reply
                 except (ValueError, KeyError, TypeError) as exc:
                     reply = {"error": str(exc), "done": False}
+                _check_deadline(deadline)
                 observations.append(reply)
                 if reply.get("done"):
                     terminal = reply
@@ -310,6 +354,7 @@ async def _run_episode(
                 )
             audit_record = {
                 "turn": turn,
+                "tool_protocol": 1 if legacy_tools else 2,
                 "input_ids": list(ids),
                 "output_ids": list(generation.token_ids),
                 "log_probs": list(generation.log_probs),
@@ -347,15 +392,20 @@ async def _run_episode(
                 environment = env.snapshot()
                 if inspect.isawaitable(environment):
                     environment = await environment
+                if audit_file is not None:
+                    audit_file.flush()
+                    os.fsync(audit_file.fileno())
+                _check_deadline(deadline)
                 continuation.save(
                     {
                         "memory": memory,
                         "groups": groups,
                         "segments": [asdict(s) for s in segments],
-                        "segment_active": segment is not None and not memory_changed,
+                        "segment_active": segment is not None and not memory_boundary,
                         "audit": audit,
                         "audit_offset": audit_file.tell() if audit_file else 0,
                         "elapsed_seconds": elapsed_before + time.monotonic() - started,
+                        "initial_dispatch_version": initial_dispatch,
                         "clears": clears,
                         "turns": turns,
                         "generated_tokens": generated_tokens,
@@ -372,9 +422,10 @@ async def _run_episode(
                 terminal_metrics = observation.get("score", {})
                 reason = "terminal"
                 break
-            # A refreshed memory prefix changes the train conditioning: branch explicitly.
-            if memory_changed:
+            # Preserve the segment layout used by earlier operational-memory runs.
+            if memory_boundary:
                 segment = None
+        _check_deadline(deadline)
         finalize = getattr(env, "finalize", None)
         if reason in (
             "turn_limit",
@@ -386,17 +437,32 @@ async def _run_episode(
                 outcome = finalize(reason)
                 if inspect.isawaitable(outcome):
                     outcome = await outcome
+            _check_deadline(deadline)
             reward = float(outcome["reward"])
             if not math.isfinite(reward):
                 raise ValueError("nonfinite finalization reward")
             terminal_metrics = outcome.get("score", {})
+            if audit_file is not None:
+                audit_file.write(
+                    json.dumps(
+                        {
+                            "type": FINALIZATION_RECORD,
+                            "termination": reason,
+                            "reward": reward,
+                            "score": terminal_metrics,
+                        },
+                        ensure_ascii=False,
+                        allow_nan=False,
+                    )
+                    + "\n"
+                )
     finally:
         if audit_file is not None:
             audit_file.close()
     for s in segments:
         s.validate()
     return EpisodeResult(
-        record["prompt_uid"],
+        normalize_prompt_uid(record["prompt_uid"]),
         trajectory_uid,
         dispatch_version,
         segments,
@@ -410,6 +476,7 @@ async def _run_episode(
         generated_tokens,
         terminal_metrics,
         tool_error_count,
+        initial_dispatch_version=initial_dispatch,
     )
 
 
@@ -425,13 +492,26 @@ class _WallClockTimeout(Exception):
     pass
 
 
-async def _with_deadline(coro, seconds):
+def _check_deadline(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _WallClockTimeout
+
+
+async def _with_deadline(call, deadline):
     # Waiting on the task separates our timer from TimeoutError raised by an
     # environment or serving RPC. Drain cancellation before using its state.
-    task = asyncio.create_task(coro)
+    async def complete():
+        _check_deadline(deadline)
+        result = await call()
+        _check_deadline(deadline)
+        return result
+
+    task = asyncio.create_task(complete())
     done = ()
     try:
-        done, _ = await asyncio.wait({task}, timeout=seconds)
+        done, _ = await asyncio.wait(
+            {task}, timeout=max(0.0, deadline - time.monotonic())
+        )
         if done:
             return task.result()
     finally:
@@ -496,6 +576,12 @@ async def _score_committed_timeout(
     policy_tokens = sum(sum(segment.response_mask) for segment in segments)
     if not policy_tokens:
         reject("no_policy_targets")
+    if audit_path is not None:
+        try:
+            with Path(audit_path).open("rb") as handle:
+                _validate_committed_audit(handle, state)
+        except (OSError, ValueError) as exc:
+            reject("invalid_committed_audit", exc)
     # Requiring a static hook gives the scorer the committed state while
     # keeping the closed execution instance out of its inputs.
     if isinstance(env, IsolatedEnvironment):
@@ -509,7 +595,9 @@ async def _score_committed_timeout(
         score = hook.__func__
     started = time.monotonic()
     try:
-        reward = await _with_deadline(score(state["environment"]), seconds)
+        reward = await _with_deadline(
+            lambda: score(state["environment"]), started + seconds
+        )
     except _WallClockTimeout as exc:
         reject("scoring_timeout", exc)
     except SandboxTimeoutScoreUnavailable as exc:
@@ -537,7 +625,7 @@ async def _score_committed_timeout(
     )
     assessment["reward_valid"] = True
     return EpisodeResult(
-        prompt_uid=record["prompt_uid"],
+        prompt_uid=normalize_prompt_uid(record["prompt_uid"]),
         trajectory_uid=uid,
         dispatch_version=dispatch_version,
         segments=segments,
@@ -551,6 +639,7 @@ async def _score_committed_timeout(
         generated_tokens=assessment["committed_generated_tokens"],
         tool_error_count=state.get("tool_error_count", 0),
         timeout_assessment=assessment,
+        initial_dispatch_version=state.get("initial_dispatch_version"),
     )
 
 
@@ -589,7 +678,7 @@ async def run_episode(
                 raise EpisodeCleanupError("environment close did not complete") from exc
         closed = True
 
-    async def execute(previous):
+    async def execute(previous, deadline=None):
         try:
             return await _run_episode(
                 record,
@@ -604,6 +693,7 @@ async def run_episode(
                 checkpoint_interval,
                 previous,
                 timings,
+                deadline,
             )
         finally:
             await close_environment()
@@ -648,7 +738,10 @@ async def run_episode(
             exhausted = "episode deadline exhausted before resume"
         else:
             try:
-                result = await _with_deadline(execute(previous), remaining)
+                deadline = started + remaining
+                result = await _with_deadline(
+                    lambda: execute(previous, deadline), deadline
+                )
             except _WallClockTimeout:
                 exhausted = "episode wall-clock deadline exceeded"
             finally:

@@ -103,18 +103,26 @@ class ProgressMixin:
             return self._stage_call("save_checkpoint", super()._save_checkpoint)
         # Native rank-level pruning precedes the full trainer/queue commit.
         # Delegate all deletion to our post-commit persistent callback instead.
-        keep = trainer.get("max_actor_ckpt_to_keep", 2)
-        prior = trainer.get("checkpoint_retention_count")
-        had_count = "checkpoint_retention_count" in trainer
+        keep = (
+            1
+            if trainer.get("remove_previous_ckpt_in_save", False)
+            else trainer.get("max_actor_ckpt_to_keep", 2)
+        )
+        overrides = {
+            "checkpoint_retention_count": keep,
+            "max_actor_ckpt_to_keep": None,
+            "max_critic_ckpt_to_keep": None,
+            "remove_previous_ckpt_in_save": False,
+        }
+        original = {key: trainer.get(key) for key in overrides if key in trainer}
         with open_dict(trainer):
-            trainer.checkpoint_retention_count = keep
-            trainer.max_actor_ckpt_to_keep = None
+            trainer.update(overrides)
         try:
             return self._stage_call("save_checkpoint", super()._save_checkpoint)
         finally:
             with open_dict(trainer):
-                trainer.max_actor_ckpt_to_keep = keep
-                if had_count:
-                    trainer.checkpoint_retention_count = prior
-                else:
-                    del trainer["checkpoint_retention_count"]
+                for key in overrides:
+                    if key in original:
+                        trainer[key] = original[key]
+                    else:
+                        del trainer[key]

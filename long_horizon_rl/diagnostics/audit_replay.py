@@ -1,17 +1,18 @@
 """Rebuild completed training segments from token-faithful episode audits."""
 
 import json
-from dataclasses import asdict
 from pathlib import Path
 from long_horizon_rl.contracts import Generation
 from long_horizon_rl.episode import run_episode
 from long_horizon_rl.parser import parse_actions
+from .provenance_check import FINALIZATION_RECORD
 
 
 class AuditReplay:
-    def __init__(self, path, tokenizer):
+    def __init__(self, path, tokenizer, schemas=None):
         self.file = Path(path).open()
         self.tokenizer = tokenizer
+        self.schemas = schemas
         self.row = None
         self.call_index = 0
 
@@ -30,6 +31,7 @@ class AuditReplay:
             self.row["action_text"],
             self.row["served_version"],
             self.row.get("max_served_version"),
+            legacy_tool_protocol=self.row.get("tool_protocol", 1) == 1,
         )
         generation.validate(cap)
         return generation
@@ -38,7 +40,11 @@ class AuditReplay:
         observation = self.row["observation"]
         if "tool_results" not in observation:
             return observation
-        actions = parse_actions(self.row["action_text"])
+        actions = parse_actions(
+            self.row["action_text"],
+            self.schemas,
+            legacy=self.row.get("tool_protocol", 1) == 1,
+        )
         results = [
             reply
             for action, reply in zip(actions, observation["tool_results"])
@@ -52,14 +58,24 @@ class AuditReplay:
     def close(self):
         pass
 
+    def finalize(self, reason):
+        line = self.file.readline()
+        if not line:
+            # Legacy audits for limit exits had no separately recorded grading.
+            return {"reward": 0.0}
+        row = json.loads(line)
+        if row.get("type") != FINALIZATION_RECORD or row.get("termination") != reason:
+            raise RuntimeError("audit finalization differs in termination")
+        return {"reward": row["reward"], "score": row["score"]}
+
 
 async def rebuild_completed(record, config, tokenizer, audit_path, summary):
-    replay = AuditReplay(audit_path, tokenizer)
+    replay = AuditReplay(audit_path, tokenizer, record.get("tool_schemas"))
     try:
         result = await run_episode(
             record,
             summary["trajectory_uid"],
-            summary["min_served_version"],
+            summary.get("dispatch_version", summary["min_served_version"]),
             replay,
             tokenizer,
             replay,

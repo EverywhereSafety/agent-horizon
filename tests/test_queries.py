@@ -2,8 +2,60 @@ import tempfile
 import json
 from pathlib import Path
 import unittest
+import pytest
 from long_horizon_rl.parser import parse_action
 from long_horizon_rl.queries import load_queries
+from long_horizon_rl.training_lineage import training_lineage
+
+
+def test_numeric_ids_are_canonical_and_mixed_type_collisions_fail(tmp_path):
+    example = json.loads(Path("examples/dynamic_counter.jsonl").read_text())
+    del example["prompt_uid"]
+    path = tmp_path / "queries.jsonl"
+
+    def write(*ids):
+        path.write_text(
+            "".join(json.dumps(dict(example, id=value)) + "\n" for value in ids)
+        )
+
+    write(0, 42)
+    records, _ = load_queries(path)
+    assert [record["prompt_uid"] for record in records] == ["0", "42"]
+    assert training_lineage(["p_0_0"], [1], ['{"prompt_uid":42}'])["prompt_uids"] == [
+        "42"
+    ]
+    write(42, "42")
+    with pytest.raises(ValueError, match="numeric and string IDs collide"):
+        load_queries(path)
+
+
+@pytest.mark.parametrize("content", ["123", "true", "null", " padded text "])
+def test_xml_preserves_declared_strings_and_converts_typed_scalars(content):
+    schema = {
+        "name": "note",
+        "parameters": {
+            "properties": {
+                "content": {"type": "string"},
+                "count": {"type": "integer"},
+                "visible": {"type": "boolean"},
+            }
+        },
+    }
+    arguments = {"content": content, "count": 2, "visible": True}
+    xml = (
+        f"<function=note><parameter=content>{content}</parameter>"
+        "<parameter=count>2</parameter><parameter=visible>true</parameter></function>"
+    )
+    assert (
+        parse_action(xml, [{"type": "function", "function": schema}])["arguments"]
+        == arguments
+    )
+    assert (
+        parse_action(json.dumps({"name": "note", "arguments": arguments}), [schema])[
+            "arguments"
+        ]
+        == arguments
+    )
 
 
 class QueryTests(unittest.TestCase):
