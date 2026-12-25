@@ -58,12 +58,24 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("data.train_files=/data/train.parquet", args)
         self.assertIn("data.val_files=/data/validation.parquet", args)
         for key, expected in [
-            ("actor_rollout_ref.actor.fsdp_config.param_offload", "False"),
-            ("actor_rollout_ref.actor.fsdp_config.optimizer_offload", "False"),
+            ("actor_rollout_ref.actor.fsdp_config.param_offload", "True"),
+            ("actor_rollout_ref.actor.fsdp_config.optimizer_offload", "True"),
+            ("actor_rollout_ref.hybrid_engine", "True"),
+            ("trainer.v1.separate_async.hybrid_rollout.enable_switch", "True"),
             ("trainer.save_freq", "100"),
         ]:
             effective = [value for value in args if value.startswith(key + "=")][-1]
             self.assertEqual(effective, key + "=" + expected)
+
+    def test_hybrid_switch_is_default_only_for_grpo_and_allows_opt_out(self):
+        switch = "trainer.v1.separate_async.hybrid_rollout.enable_switch"
+        for profile in ("train_smoke.sh", "train_opd.sh"):
+            with self.subTest(profile=profile):
+                args = self.launch(profile)
+                self.assertIn("actor_rollout_ref.hybrid_engine=False", args)
+                self.assertFalse(any(arg.startswith(switch + "=") for arg in args))
+        args = self.launch("train_long_horizon.sh", [switch + "=false"])
+        self.assertEqual(args[-1], switch + "=false")
 
     def test_optional_model_backend_and_cpu_configuration(self):
         args = self.launch(

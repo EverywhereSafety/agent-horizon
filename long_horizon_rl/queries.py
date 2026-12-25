@@ -6,8 +6,10 @@ import json
 from pathlib import Path
 
 if __package__:
+    from .contracts import normalize_prompt_uid
     from .environments import environment_factory
 else:
+    from long_horizon_rl.contracts import normalize_prompt_uid
     from long_horizon_rl.environments import environment_factory
 
 
@@ -27,6 +29,7 @@ def query_from_row(row):
 
 def load_queries(path, split=None):
     supported, deferred = [], []
+    uid_types = {}
     for line_number, line in enumerate(Path(path).read_text().splitlines(), 1):
         if not line.strip():
             continue
@@ -57,12 +60,22 @@ def load_queries(path, split=None):
         ):
             ast.parse(source)  # Syntax check only. Runtime code belongs in the sandbox.
         record = dict(record)
-        record["prompt_uid"] = (
-            record.get("prompt_uid")
-            or record.get("id")
-            or record.get("task_id")
-            or hashlib.sha256(line.encode()).hexdigest()[:24]
+        raw_uid = next(
+            (
+                record[key]
+                for key in ("prompt_uid", "id", "task_id")
+                if record.get(key) not in (None, "")
+            ),
+            None,
         )
+        if raw_uid is None:
+            raw_uid = hashlib.sha256(line.encode()).hexdigest()[:24]
+        uid = normalize_prompt_uid(raw_uid)
+        if uid_types.setdefault(uid, type(raw_uid)) != type(raw_uid):
+            raise ValueError(
+                f"line {line_number}: numeric and string IDs collide for {uid}"
+            )
+        record["prompt_uid"] = uid
         record["agent_info"] = dict(record.get("agent_info", {}))
         if "assistant_turn_limit" in record:
             limit = record["assistant_turn_limit"]

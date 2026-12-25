@@ -7,6 +7,8 @@ export LONG_HORIZON_TRAINER_MODULE=long_horizon_rl.train
 exec bash "$project_root/scripts/launch_train.sh" \
  trainer.v1.trainer_mode=long_horizon_separate_async \
  trainer.v1.separate_async.num_warmup_batches=1 \
+ actor_rollout_ref.hybrid_engine=True \
+ trainer.v1.separate_async.hybrid_rollout.enable_switch=True \
  trainer.v1.sampler.max_off_policy_threshold=4 \
  actor_rollout_ref.rollout.enforce_eager=False \
  actor_rollout_ref.rollout.engine_kwargs.vllm.async_scheduling=True \
@@ -18,8 +20,8 @@ exec bash "$project_root/scripts/launch_train.sh" \
  data.train_batch_size=64 data.max_prompt_length=8192 data.max_response_length=131072 \
  actor_rollout_ref.actor.ppo_mini_batch_size=64 \
  actor_rollout_ref.actor.ppo_epochs=1 \
- actor_rollout_ref.actor.fsdp_config.param_offload=False \
- actor_rollout_ref.actor.fsdp_config.optimizer_offload=False \
+ actor_rollout_ref.actor.fsdp_config.param_offload=True \
+ actor_rollout_ref.actor.fsdp_config.optimizer_offload=True \
  actor_rollout_ref.actor.optim.lr=2e-6 \
  actor_rollout_ref.actor.clip_ratio=0.004 \
  actor_rollout_ref.actor.clip_ratio_low=0.004 \

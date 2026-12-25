@@ -6,9 +6,37 @@ import os
 import traceback
 from pathlib import Path
 
+from .contracts import EpisodeCleanupError, MAX_TIMEOUT_REWARD
+
 
 class CancelledTrajectory(RuntimeError):
     pass
+
+
+def valid_episode_outputs(outputs, *, accept_scored_timeouts=False):
+    if not outputs:
+        return False
+    final = outputs[-1]
+    termination = final.extra_fields["termination"]
+    if termination in ("terminal", "turn_limit", "generation_limit"):
+        return True
+    if termination != "episode_timeout" or not accept_scored_timeouts:
+        return False
+    assessment = final.extra_fields.get("timeout_assessment") or {}
+    reward = final.reward_score
+    offset = assessment.get("committed_audit_offset")
+    return (
+        assessment.get("reward_valid") is True
+        and bool(assessment.get("assessment_state_ref"))
+        and type(offset) is int
+        and offset >= 0
+        and reward is not None
+        and abs(reward) <= MAX_TIMEOUT_REWARD
+        and all(
+            any(output.response_mask) and output.reward_score == reward
+            for output in outputs
+        )
+    )
 
 
 class CancellationLedger:
@@ -55,14 +83,22 @@ async def select_attempts(factory, uids, retain, predicate, ledger, cancel_timeo
     """
     if not 0 < retain <= len(uids) or len(set(uids)) != len(uids):
         raise ValueError("invalid candidate identities")
+    available = [uid for uid in uids if not ledger.path(uid).exists()]
+    if len(available) < retain:
+        raise RuntimeError(
+            f"insufficient valid trajectories ({len(available)}/{retain}): "
+            "remaining candidates are permanently cancelled"
+        )
     order = {}
     counter = 0
 
     async def run(uid):
         nonlocal counter
-        ledger.check(uid)
         try:
+            ledger.check(uid)
             return await factory(uid)
+        except CancelledTrajectory:
+            raise
         except Exception as exc:
             path = ledger.path(uid).with_name(
                 ledger.path(uid).name.replace(".cancelled.json", ".failure.json")
@@ -86,7 +122,7 @@ async def select_attempts(factory, uids, retain, predicate, ledger, cancel_timeo
             order[uid] = counter
             counter += 1
 
-    tasks = {asyncio.create_task(run(uid)): uid for uid in uids}
+    tasks = {asyncio.create_task(run(uid)): uid for uid in available}
     pending = set(tasks)
     selected = []
     chosen = set()
@@ -107,10 +143,13 @@ async def select_attempts(factory, uids, retain, predicate, ledger, cancel_timeo
         for task in done:
             if not task.cancelled():
                 exc = task.exception()
-                # A previously failed attempt is already settled; cancellation
-                # itself failing is not. Errors seen before selection are kept
-                # distinct from those arising while stopping active work.
-                if exc is not None and task in pending:
+                if isinstance(exc, CancelledTrajectory):
+                    continue
+                # An ordinary failed attempt can be settled before selection.
+                # A cleanup failure always blocks publication.
+                if isinstance(exc, EpisodeCleanupError) or (
+                    exc is not None and task in pending
+                ):
                     raise RuntimeError("trajectory cancellation failed") from exc
                 ledger.acknowledge(
                     tasks[task],

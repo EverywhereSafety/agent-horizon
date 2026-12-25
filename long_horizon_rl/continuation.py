@@ -22,6 +22,11 @@ class ContinuationStore:
         # Preserve compatibility with existing no-deadline continuations.
         if settings.get("episode_timeout_seconds") is None:
             settings.pop("episode_timeout_seconds", None)
+        if (
+            settings.get("episode_timeout_seconds") is None
+            or settings.get("timeout_scoring_seconds") is None
+        ):
+            settings.pop("timeout_scoring_seconds", None)
         # A disabled additive feature must not invalidate existing checkpoints.
         if not settings.get("context_feedback_enabled", False):
             for key in (

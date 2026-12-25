@@ -7,6 +7,7 @@ from long_horizon_rl.contracts import Config
 from examples.smoke import CounterEnvironment
 from long_horizon_rl.episode import run_episode
 from examples.smoke import FixtureBackend, FixtureTokenizer
+from long_horizon_rl.replay import VersionedReplay
 
 
 class ContinuationTests(unittest.IsolatedAsyncioTestCase):
@@ -78,3 +79,61 @@ class ContinuationTests(unittest.IsolatedAsyncioTestCase):
             ContinuationStore(path, {"x": 1}, cfg).save({"next_turn": 3})
             with self.assertRaises(ValueError):
                 ContinuationStore(path, {"x": 2}, cfg).load()
+
+    async def test_corrupt_audit_preserves_boundary_and_redispatch_uses_new_version(
+        self,
+    ):
+        class Interrupted(FixtureBackend):
+            async def generate(self, ids, cap, version, uid, turn):
+                if turn == 2:
+                    raise RuntimeError("interrupted")
+                return await super().generate(ids, cap, version, uid, turn)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            record = {"prompt_uid": "p", "messages": []}
+            config = Config()
+            audit = path / "audit.jsonl"
+            store = ContinuationStore(path / "state.json", record, config)
+
+            async def run(backend, version):
+                return await run_episode(
+                    record,
+                    "p-0",
+                    version,
+                    backend,
+                    FixtureTokenizer(),
+                    CounterEnvironment(1),
+                    config,
+                    audit_path=audit,
+                    continuation=store,
+                    checkpoint_interval=1,
+                )
+
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                await run(Interrupted(), 1)
+            original = audit.read_bytes()
+            state = store.path.read_bytes()
+            audit.write_bytes(original[:12])
+            with self.assertRaisesRegex(ValueError, "committed audit"):
+                await run(FixtureBackend(), 7)
+            self.assertEqual(audit.read_bytes(), original[:12])
+            self.assertEqual(store.path.read_bytes(), state)
+            audit.unlink()
+            with self.assertRaisesRegex(ValueError, "committed audit"):
+                await run(FixtureBackend(), 7)
+            self.assertEqual(store.path.read_bytes(), state)
+
+            audit.write_bytes(original + b"uncommitted tail \xff")
+            resumed = await run(FixtureBackend(), 7)
+            self.assertEqual(resumed.initial_dispatch_version, 1)
+            self.assertEqual(resumed.dispatch_version, 7)
+            self.assertEqual(
+                (resumed.min_served_version, resumed.max_served_version), (1, 7)
+            )
+            self.assertNotIn(b"uncommitted tail", audit.read_bytes())
+            self.assertIsNone(store.load())
+            replay = VersionedReplay(max_lag=1)
+            replay.version = 7
+            replay.add([resumed])
+            self.assertEqual(replay.take(), [resumed])

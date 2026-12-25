@@ -3,6 +3,7 @@ import pytest
 from pathlib import Path
 from long_horizon_rl.contracts import Config
 from long_horizon_rl.continuation import ContinuationStore
+from long_horizon_rl.parser import template_tools
 
 
 def tokenizer_class(builder_class=None):
@@ -17,7 +18,11 @@ def tokenizer_class(builder_class=None):
         def __init__(self, tokenizer, chat_template_kwargs):
             self.kwargs = chat_template_kwargs
 
-    ns = {"QwenContinuousTokenBuilder": builder_class or Builder, "json": json}
+    ns = {
+        "QwenContinuousTokenBuilder": builder_class or Builder,
+        "json": json,
+        "template_tools": template_tools,
+    }
     exec(compile(ast.Module(body=[cls], type_ignores=[]), "adapter-test", "exec"), ns)
     return ns["QwenTokenizer"]
 
@@ -72,9 +77,10 @@ def test_native_builder_receives_tools_once_with_thinking():
         {"name": "puzzle", "parameters": {"type": "object", "properties": {}}},
         {"name": "run_python", "parameters": {"type": "object", "properties": {}}},
     ]
-    for thinking in [False, True]:
+    wrapped = [{"type": "function", "function": schema} for schema in schemas]
+    for thinking, supplied in [(False, schemas), (True, wrapped)]:
         tokenizer = Tokenizer()
-        adapter = cls(tokenizer, schemas, enable_thinking=thinking)
+        adapter = cls(tokenizer, supplied, enable_thinking=thinking)
         adapter.initial([{"role": "user", "content": "Puzzle"}])
         assert len(tokenizer.calls) == 1
         tools, kwargs = tokenizer.calls[0]

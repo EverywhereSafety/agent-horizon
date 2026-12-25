@@ -1,4 +1,8 @@
-from long_horizon_rl.group_selection import CancellationLedger, select_attempts
+from long_horizon_rl.group_selection import (
+    CancellationLedger,
+    select_attempts,
+    valid_episode_outputs,
+)
 from long_horizon_rl.cancellation import cancel_aware_client
 
 """Thin adapter for the pinned verl V1 AgentLoop/TransferQueue interfaces."""
@@ -24,19 +28,62 @@ from verl.trainer.ppo.v1.agent_loop_tq import (
     apply_greedy_sampling_params,
 )
 from verl.utils.tokenizer.continuous_token import QwenContinuousTokenBuilder
-from long_horizon_rl.contracts import Config, Generation, EpisodeResult, Segment
-from long_horizon_rl.episode import run_episode
+from long_horizon_rl.contracts import (
+    Config,
+    Generation,
+    EpisodeResult,
+    Segment,
+    normalize_prompt_uid,
+)
+from long_horizon_rl.episode import EpisodeDeadlineExceeded, run_episode
+from long_horizon_rl.parser import template_tools
 from long_horizon_rl.environments import make_environment
 from long_horizon_rl.continuation import ContinuationStore
+from long_horizon_rl.timeline import record_event, timeline_enabled
+from .publication_v1 import (
+    _GroupPublishStatusUncertain,
+    audit_root,
+    clear_uncertain_publication,
+    record_uncertain_publication,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _group_path(uid):
+    return audit_root() / (str(uid).replace("/", "_") + ".group.json")
+
+
+async def _prompt_status(partition, uid):
+    partitions = await asyncio.to_thread(tq.kv_list, partition)
+    return (partitions or {}).get(partition, {}).get(uid, {}).get("status")
+
+
+async def _write_prompt_status(partition, prompt, status):
+    uid = prompt["uid"]
+    try:
+        await tq.async_kv_put(key=uid, partition_id=partition, tag={"status": status})
+    except (Exception, asyncio.CancelledError) as exc:
+        record_uncertain_publication(
+            partition,
+            uid,
+            prompt.get("global_steps"),
+            include_pending=status == "running",
+        )
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        raise _GroupPublishStatusUncertain(
+            f"Cannot confirm {status} status for group {uid}"
+        ) from exc
 
 
 def recovery_uid(record, fallback):
     path = os.environ.get("LONG_HORIZON_RECOVERY_GROUPS")
     if not path:
         return fallback
-    return json.loads(Path(path).read_text()).get(record["prompt_uid"], fallback)
+    return json.loads(Path(path).read_text()).get(
+        normalize_prompt_uid(record["prompt_uid"]), fallback
+    )
 
 
 class LongHorizonOutput(AgentLoopOutput):
@@ -58,11 +105,7 @@ class QwenTokenizer:
             "<think>\n" if enable_thinking else ""
         )
         template_kwargs = {"enable_thinking": enable_thinking}
-        self.tools = (
-            [{"type": "function", "function": schema} for schema in tool_schemas]
-            if tool_schemas
-            else None
-        )
+        self.tools = template_tools(tool_schemas)
         self.builder = QwenContinuousTokenBuilder(
             tokenizer, chat_template_kwargs=template_kwargs
         )
@@ -186,6 +229,7 @@ class LongHorizonAgentLoop(AgentLoopBase):
         )
         replay_path = audit_path.with_suffix(".replay.json")
         cached = None
+        attempt_versions = {}
         if replay_path.exists():
             cached = json.loads(replay_path.read_text())
             if cached["fingerprint"] != store.fingerprint:
@@ -210,33 +254,57 @@ class LongHorizonAgentLoop(AgentLoopBase):
                 maximum,
             )
         else:
-            env = await make_environment(record).start()
+            if store.load() is None and audit_path.exists():
+                audit_path.unlink()
+            timings = {} if timeline_enabled() else None
             try:
-                if store.load() is None and audit_path.exists():
-                    audit_path.unlink()
                 result = await run_episode(
                     record,
                     uid,
                     int(kwargs["global_steps"]),
                     backend,
                     tokenizer,
-                    env,
+                    make_environment(record),
                     self.episode_config,
                     audit_path=audit_path,
                     continuation=store,
+                    timings=timings,
+                    start_environment=True,
                 )
             finally:
-                await env.close()
+                if timings is not None:
+                    record_event(
+                        "attempt_work",
+                        group_uid=kwargs["uid"],
+                        trajectory_uid=uid,
+                        timings=timings,
+                        attempt_min_version=min(backend.min_versions, default=None),
+                        attempt_max_version=max(backend.max_versions, default=None),
+                    )
             minimum = min(backend.min_versions + [result.min_served_version])
             maximum = max(backend.max_versions + [result.max_served_version])
+            if result.timeout_assessment is not None:
+                attempt_versions = {
+                    "attempt_min_served_version": minimum,
+                    "attempt_max_served_version": maximum,
+                }
+                minimum = result.min_served_version
+                maximum = result.max_served_version
         ledger.check(uid)
+        assessment_fields = (
+            {"timeout_assessment": result.timeout_assessment}
+            if result.timeout_assessment is not None
+            else {}
+        )
         result.terminal_metrics.setdefault("tool_error_count", result.tool_error_count)
         summary_path = audit_path.with_suffix(".result.json")
         summary_tmp = summary_path.with_suffix(".tmp")
         summary_tmp.write_text(
             json.dumps(
                 {
-                    "prompt_uid": record["prompt_uid"],
+                    "prompt_uid": normalize_prompt_uid(record["prompt_uid"]),
+                    "dispatch_version": int(kwargs["global_steps"]),
+                    "initial_dispatch_version": result.initial_dispatch_version,
                     "trajectory_uid": uid,
                     "termination": result.termination,
                     "reward": result.reward,
@@ -257,6 +325,8 @@ class LongHorizonAgentLoop(AgentLoopBase):
                     "version_range_complete": result.version_range_complete,
                     "elapsed_seconds": time.monotonic() - start,
                     "audit_path": str(audit_path),
+                    **assessment_fields,
+                    **attempt_versions,
                 },
                 ensure_ascii=False,
                 allow_nan=False,
@@ -269,6 +339,8 @@ class LongHorizonAgentLoop(AgentLoopBase):
             replay_tmp = replay_path.with_suffix(".tmp")
             state = asdict(result)
             state["audit"] = []
+            if not assessment_fields:
+                state.pop("timeout_assessment")
             replay_tmp.write_text(
                 json.dumps(
                     {
@@ -281,6 +353,9 @@ class LongHorizonAgentLoop(AgentLoopBase):
                 )
             )
             replay_tmp.replace(replay_path)
+        if result.timeout_assessment is not None:
+            # Keep the scored boundary recoverable until the replay cache exists.
+            store.complete()
         outputs = []
         for i, segment in enumerate(result.segments):
             if not any(segment.response_mask):
@@ -305,6 +380,7 @@ class LongHorizonAgentLoop(AgentLoopBase):
                         "max_global_steps": maximum,
                         "generation_version_ranges": segment.generation_version_ranges,
                         "version_range_complete": result.version_range_complete,
+                        **assessment_fields,
                         "reward_extra_info": {
                             "context_clears": result.context_clears,
                             "terminal": result.termination == "terminal",
@@ -361,26 +437,58 @@ class GroupWorker(_Worker):
     async def _run_prompt(self, prompt, sampling_params, trajectory, trace=False):
         uid = prompt["uid"]
         partition = "val" if trajectory["validate"] else "train"
-        await tq.async_kv_put(
-            key=uid, partition_id=partition, tag={"status": "running"}
+        if _group_path(uid).exists():
+            # A retried call must not reopen the same published/consumed key.
+            # Native checkpoint recovery explicitly registers pending prompts.
+            try:
+                status = await _prompt_status(partition, uid)
+            except (Exception, asyncio.CancelledError) as exc:
+                record_uncertain_publication(
+                    partition, uid, prompt.get("global_steps"), include_pending=True
+                )
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                raise _GroupPublishStatusUncertain(
+                    f"Cannot confirm published group {uid} before retrying"
+                ) from exc
+            if status == "finished":
+                return
+            if status != "pending":
+                record_uncertain_publication(partition, uid, prompt.get("global_steps"))
+                raise _GroupPublishStatusUncertain(
+                    f"Cannot reopen published group {uid} with queue status {status!r}"
+                )
+            clear_uncertain_publication(partition, uid)
+        record_event(
+            "group_started",
+            group_uid=uid,
+            partition=partition,
+            dispatch_version=prompt.get("global_steps"),
         )
+        await _write_prompt_status(partition, prompt, "running")
         try:
             return await self._run_prompt_selected(
                 prompt, sampling_params, trajectory, trace
             )
-        except (Exception, asyncio.CancelledError) as exc:
-            logger.exception("Prompt preparation failed for %s", uid)
-            await tq.async_kv_put(
-                key=uid, partition_id=partition, tag={"status": "failure"}
+        except _GroupPublishStatusUncertain:
+            raise
+        except Exception as exc:
+            record_event(
+                "group_failed",
+                group_uid=uid,
+                partition=partition,
+                reason=type(exc).__name__,
             )
-            if isinstance(exc, asyncio.CancelledError):
-                raise
+            logger.exception("Prompt preparation failed for %s", uid)
+            await _write_prompt_status(partition, prompt, "failure")
 
     async def _run_prompt_selected(
         self, prompt, sampling_params, trajectory, trace=False
     ):
         prompt = dict(prompt)
         uid = prompt["uid"]
+        record = json.loads(prompt["record_json"])
+        prompt_uid = normalize_prompt_uid(record["prompt_uid"])
         validate = trajectory["validate"]
         partition = "val" if validate else "train"
         retain = prompt.pop(
@@ -415,22 +523,25 @@ class GroupWorker(_Worker):
         run_sampling_params = dict(sampling_params)
         if not validate and not do_sample:
             apply_greedy_sampling_params(run_sampling_params)
-        original_uid = recovery_uid(json.loads(prompt["record_json"]), uid)
+        original_uid = recovery_uid(record, uid)
         previous_group = Path(
             os.environ.get("LONG_HORIZON_AUDIT_DIR", "outputs/episodes")
         ) / (str(original_uid) + ".group.json")
         sessions = list(range(attempts))
         replay_order = None
+        timeout_candidates = {}
+        if not previous_group.exists():
+            previous_group = previous_group.with_suffix(".pending.json")
         if not validate and previous_group.exists():
             group = json.loads(previous_group.read_text())
             if (
                 group["retained"] != retain
                 or group["attempts"] != attempts
-                or group["prompt_uid"]
-                != json.loads(prompt["record_json"])["prompt_uid"]
+                or normalize_prompt_uid(group["prompt_uid"]) != prompt_uid
             ):
                 raise ValueError("completed group contract changed")
             replay_order = group["selected_trajectories"]
+            timeout_candidates.update(group.get("timeout_candidates", {}))
             if len(set(replay_order)) != retain or any(
                 not u.startswith(str(original_uid) + "/") for u in replay_order
             ):
@@ -444,24 +555,76 @@ class GroupWorker(_Worker):
                     raise ValueError("selected completed trajectory cache missing")
         ledger = CancellationLedger(previous_group.parent)
         candidate_uids = [f"{original_uid}/{i}" for i in sessions]
+        group_path = _group_path(uid)
 
         async def factory(candidate_uid):
             session = int(candidate_uid.rsplit("/", 1)[1])
-            return await self._run_agent_loop(
-                dict(run_sampling_params),
-                trajectory=trajectory,
-                trace=trace,
-                session_id=session,
-                **prompt,
-            )
+            identity = {
+                "group_uid": uid,
+                "trajectory_uid": candidate_uid,
+                "partition": partition,
+            }
+            record_event("attempt_started", **identity)
+            try:
+                outputs = await self._run_agent_loop(
+                    dict(run_sampling_params),
+                    trajectory=trajectory,
+                    trace=trace,
+                    session_id=session,
+                    **prompt,
+                )
+            except EpisodeDeadlineExceeded as exc:
+                if exc.timeout_assessment is not None:
+                    timeout_candidates[candidate_uid] = exc.timeout_assessment
+                record_event(
+                    "attempt_finished",
+                    **identity,
+                    status="episode_timeout",
+                    assessment=exc.timeout_assessment,
+                )
+                raise
+            except (Exception, asyncio.CancelledError) as exc:
+                record_event(
+                    "attempt_finished",
+                    **identity,
+                    status=(
+                        "cancelled"
+                        if isinstance(exc, asyncio.CancelledError)
+                        else "failed"
+                    ),
+                    reason=type(exc).__name__,
+                )
+                raise
+            if outputs and outputs[-1].extra_fields.get("timeout_assessment"):
+                timeout_candidates[candidate_uid] = {
+                    **outputs[-1].extra_fields["timeout_assessment"],
+                    "reward": outputs[-1].reward_score,
+                }
+            if outputs:
+                final = outputs[-1]
+                record_event(
+                    "attempt_finished",
+                    **identity,
+                    status=final.extra_fields["termination"],
+                    reward=final.reward_score,
+                    assessment=final.extra_fields.get("timeout_assessment"),
+                    min_version=final.extra_fields.get("min_global_steps"),
+                    max_version=final.extra_fields.get("max_global_steps"),
+                )
+            return outputs
 
         def valid(outputs):
-            return bool(outputs) and outputs[-1].extra_fields["termination"] in (
-                "terminal",
-                "turn_limit",
-                "generation_limit",
+            return valid_episode_outputs(
+                outputs,
+                accept_scored_timeouts=(
+                    not validate
+                    and agent_settings.get("episode_timeout_seconds") is not None
+                    and agent_settings.get("timeout_scoring_seconds") is not None
+                ),
             )
 
+        replayable_publication = False
+        finish_requested = False
         try:
             selected = await select_attempts(
                 factory, candidate_uids, retain, valid, ledger
@@ -476,56 +639,156 @@ class GroupWorker(_Worker):
                 from .opd_scoring import score_earlier_segments
 
                 await score_earlier_segments(self, selected[:retain], prompt)
-            for session, outputs in enumerate(selected[:retain]):
-                ledger.check(outputs[-1].extra_fields["trajectory_uid"])
-                await super()._agent_loop_postprocess(
-                    outputs, validate, session_id=session, **prompt
-                )
-            group_path = Path(
-                os.environ.get("LONG_HORIZON_AUDIT_DIR", "outputs/episodes")
-            ) / (str(uid).replace("/", "_") + ".group.json")
+            selected_uids = [o[-1].extra_fields["trajectory_uid"] for o in selected]
             group_path.parent.mkdir(parents=True, exist_ok=True)
             group_tmp = group_path.with_suffix(".tmp")
-            group_tmp.write_text(
-                json.dumps(
+            with group_tmp.open("w") as handle:
+                json.dump(
                     {
                         "uid": uid,
-                        "prompt_uid": json.loads(prompt["record_json"])["prompt_uid"],
+                        "dispatch_version": prompt.get("global_steps"),
+                        "prompt_uid": prompt_uid,
                         "trajectory_group_uid": original_uid,
                         "reused_group": replay_order is not None,
                         "attempts": attempts,
                         "dispatched_attempts": len(sessions),
                         "retained": retain,
                         "partition": partition,
-                        "selected_trajectories": [
-                            o[-1].extra_fields["trajectory_uid"]
-                            for o in selected[:retain]
-                        ],
+                        "selected_trajectories": selected_uids,
                         "cancelled_trajectories": [
                             candidate_uid
                             for candidate_uid in candidate_uids
-                            if candidate_uid
-                            not in {
-                                o[-1].extra_fields["trajectory_uid"]
-                                for o in selected[:retain]
-                            }
+                            if candidate_uid not in selected_uids
                         ],
+                        **(
+                            {
+                                "timeout_candidates": {
+                                    candidate: {
+                                        **assessment,
+                                        "selected": candidate in selected_uids,
+                                    }
+                                    for candidate, assessment in timeout_candidates.items()
+                                }
+                            }
+                            if timeout_candidates
+                            else {}
+                        ),
                     },
+                    handle,
                     ensure_ascii=False,
+                    allow_nan=False,
                 )
-            )
+                handle.flush()
+                os.fsync(handle.fileno())
+            if not validate:
+                # Reusing these session indexes also overwrites any rows from
+                # an interrupted publication under their original native keys.
+                pending = group_path.with_suffix(".pending.json")
+                group_tmp.replace(pending)
+                group_tmp = pending
+                replayable_publication = True
+            for session, outputs in enumerate(selected):
+                ledger.check(outputs[-1].extra_fields["trajectory_uid"])
+                if validate:
+                    for output in outputs:
+                        info = output.extra_fields.get("reward_extra_info", {})
+                        # Native validation already collects rm_scores as reward.
+                        output.extra_fields["reward_extra_info"] = {
+                            key: value for key, value in info.items() if key != "reward"
+                        }
+                await super()._agent_loop_postprocess(
+                    outputs, validate, session_id=session, **prompt
+                )
             group_tmp.replace(group_path)
+            ready_requested = time.time()
+            finish_requested = True
             await tq.async_kv_put(
                 key=uid, partition_id=partition, tag={"status": "finished"}
             )
-        except (Exception, asyncio.CancelledError) as exc:
-            for candidate_uid in candidate_uids:
-                ledger.mark(candidate_uid, "group_failed_or_cancelled")
-            logger.exception("Prompt group failed for %s", uid)
-            await tq.async_kv_put(
-                key=uid, partition_id=partition, tag={"status": "failure"}
+            record_event(
+                "group_ready",
+                group_uid=uid,
+                partition=partition,
+                time=ready_requested,
+                dispatched_attempts=len(sessions),
+                selected=selected_uids,
+                dispatch_version=prompt.get("global_steps"),
             )
-            if isinstance(exc, asyncio.CancelledError):
+        except (Exception, asyncio.CancelledError) as exc:
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            if finish_requested:
+                # A missing acknowledgement can follow a successful write or a
+                # learner claim. Even "running" may race a delayed commit.
+                status = None
+                status_error = None
+                for attempt in range(3):
+                    try:
+                        status = await _prompt_status(partition, uid)
+                    except Exception as error:
+                        status_error = error
+                    else:
+                        status_error = None
+                        if status == "finished":
+                            break
+                    if attempt < 2:
+                        await asyncio.sleep(0.1)
+                if status != "finished":
+                    record_uncertain_publication(
+                        partition, uid, prompt.get("global_steps")
+                    )
+                record_event(
+                    "group_publish_ack_uncertain",
+                    group_uid=uid,
+                    partition=partition,
+                    reason=type(exc).__name__,
+                    queue_status=status,
+                )
+                logger.warning(
+                    "Final acknowledgement for %s was lost; queue status is %s",
+                    uid,
+                    status,
+                )
+                if cancelled:
+                    raise
+                if status == "finished":
+                    return
+                raise _GroupPublishStatusUncertain(
+                    f"Unconfirmed publication of {uid}; retained {group_path}"
+                ) from (status_error or exc)
+            record_event(
+                "group_failed",
+                group_uid=uid,
+                partition=partition,
+                reason=type(exc).__name__,
+            )
+            preserve_replay = replayable_publication and not cancelled
+            if not preserve_replay:
+                for candidate_uid in candidate_uids:
+                    ledger.mark(candidate_uid, "group_failed_or_cancelled")
+            try:
+                if not preserve_replay:
+                    group_path.with_suffix(".pending.json").unlink(missing_ok=True)
+                if timeout_candidates:
+                    failure_path = group_path.with_suffix(".failure.json")
+                    failure_tmp = failure_path.with_suffix(".tmp")
+                    failure_tmp.write_text(
+                        json.dumps(
+                            {
+                                "uid": uid,
+                                "partition": partition,
+                                "timeout_candidates": {
+                                    candidate: {**assessment, "selected": False}
+                                    for candidate, assessment in timeout_candidates.items()
+                                },
+                            },
+                            allow_nan=False,
+                        )
+                    )
+                    failure_tmp.replace(failure_path)
+            finally:
+                logger.exception("Prompt group failed for %s", uid)
+                await _write_prompt_status(partition, prompt, "failure")
+            if cancelled:
                 raise
 
 
